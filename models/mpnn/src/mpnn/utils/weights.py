@@ -31,7 +31,9 @@ def load_legacy_weights(model: torch.nn.Module, weights_path: str) -> None:
       - Reorders pairwise backbone distance embedding weights to match the new
         atom-pair ordering.
       - Reorders token (AA) embeddings/projections weights from the legacy order
-        (alphabetical 1-letter) to the new order (alphabetical 3-letter).
+        (alphabetical 1-letter) to the new order (alphabetical 3-letter). This
+        includes the input (token) columns of the one-hot MSA embedding of
+        MSAMPNN.
     """
     # Load legacy checkpoint state dict.
     checkpoint = torch.load(weights_path, map_location="cpu", weights_only=False)
@@ -148,6 +150,26 @@ def load_legacy_weights(model: torch.nn.Module, weights_path: str) -> None:
         "W_nodes_y.bias": "W_ligand_nodes_embed.bias",
         "W_edges_y.weight": "W_ligand_edges_embed.weight",
         "W_edges_y.bias": "W_ligand_edges_embed.bias",
+        # MSAMPNN (legacy "msa_mpnn" model_type).
+        "features.linear_MSA.weight": "graph_featurization_module.msa_token_embedding.weight",
+        "features.norm_MSA.weight": "graph_featurization_module.msa_token_norm.weight",
+        "features.norm_MSA.bias": "graph_featurization_module.msa_token_norm.bias",
+        "linear_MSA_0.weight": "graph_featurization_module.msa_node_embedding.weight",
+        "linear_MSA_0.bias": "graph_featurization_module.msa_node_embedding.bias",
+        "ln0.weight": "graph_featurization_module.msa_node_norm.weight",
+        "ln0.bias": "graph_featurization_module.msa_node_norm.bias",
+        "linear_MSA_1.weight": "graph_featurization_module.msa_edge_first_embedding.weight",
+        "linear_MSA_1.bias": "graph_featurization_module.msa_edge_first_embedding.bias",
+        "ln1.weight": "graph_featurization_module.msa_edge_first_norm.weight",
+        "ln1.bias": "graph_featurization_module.msa_edge_first_norm.bias",
+        "linear_MSA_2.weight": "graph_featurization_module.msa_edge_second_embedding.weight",
+        "linear_MSA_2.bias": "graph_featurization_module.msa_edge_second_embedding.bias",
+        "ln2.weight": "graph_featurization_module.msa_edge_second_norm.weight",
+        "ln2.bias": "graph_featurization_module.msa_edge_second_norm.bias",
+        "linear_MSA_down.weight": "graph_featurization_module.msa_edge_down.weight",
+        "linear_MSA_down.bias": "graph_featurization_module.msa_edge_down.bias",
+        "linear_E_combine.weight": "edge_combine.weight",
+        "linear_E_combine.bias": "edge_combine.bias",
         "V_C.weight": "W_final_context_embed.weight",
         "V_C_norm.weight": "final_context_norm.weight",
         "V_C_norm.bias": "final_context_norm.bias",
@@ -318,6 +340,16 @@ def load_legacy_weights(model: torch.nn.Module, weights_path: str) -> None:
                 ]
             else:
                 raise ValueError(f"Unrecognized key for token projection: {key}")
+
+    # Permute the token order of the one-hot MSA input of the MSA token
+    # embedding (input columns are tokens, in the legacy order).
+    msa_token_input_keys = ["graph_featurization_module.msa_token_embedding.weight"]
+    for key in msa_token_input_keys:
+        if key in checkpoint_state_dict:
+            legacy_weight = checkpoint_state_dict[key]
+            checkpoint_state_dict[key] = legacy_weight[
+                :, [legacy_token_order.index(aa) for aa in token_order]
+            ]
 
     # Load the modified state dict into the model.
     model.load_state_dict(checkpoint_state_dict, strict=True)

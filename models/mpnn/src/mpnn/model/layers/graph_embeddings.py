@@ -2,7 +2,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-from atomworks.constants import ELEMENT_NAME_TO_ATOMIC_NUMBER
+from atomworks.constants import ELEMENT_NAME_TO_ATOMIC_NUMBER, UNKNOWN_AA
 from mpnn.model.layers.message_passing import gather_edges, gather_nodes
 from mpnn.model.layers.positional_encoding import PositionalEncodings
 from mpnn.transforms.feature_aggregation.token_encodings import MPNN_TOKEN_ENCODING
@@ -2437,3 +2437,140 @@ class ProteinFeaturesLigand(ProteinFeatures):
         else:
             input_features["X_pre_noise"] = input_features["X"].clone()
             input_features["Y_pre_noise"] = input_features["Y"].clone()
+
+
+class ProteinFeaturesMSA(ProteinFeatures):
+    """
+    Graph featurization for MSA-aware MPNN.
+
+    On top of the structure-derived edge features of ProteinFeatures, this
+    module embeds a one-hot encoded MSA into both node features and edge
+    features. The computation is mathematically equivalent to the original
+    fused_mpnn "msa_mpnn" implementation (so that its weights can be loaded
+    with ``mpnn.utils.weights.load_legacy_weights``):
+
+        msa_features = LN(Linear_noBias(msa_onehot)) * residue_mask      [B,L,N,F]
+        V            = mean_N( LN0(Linear0(msa_features)) )              [B,L,F]
+        M1           = LN1(Linear1(msa_features))                        [B,L,N,M]
+        M2           = LN2(Linear2(msa_features))                        [B,L,N,M]
+        E_msa[i,j]   = Linear_down( flatten_{q,h}( sum_n M1[i,n,h] *
+                                       M2[j,n,q] / N ) ),  j in nbrs(i)  [B,L,K,E]
+
+    The structural edge features "E" are returned unchanged; the model combines
+    them with "E_msa" (see MSAMPNN).
+
+    Input features used (in addition to those of ProteinFeatures):
+        - msa (torch.Tensor): [B, N, L, T] - one-hot MSA, T =
+            TOKEN_ENCODING.n_tokens. By convention the first row is the
+            query/wild-type row; callers are expected to have already blanked it
+            out (set to the unknown token) as the original model does.
+        - msa_column_drop_rate (float, optional): if given and >= 0, every
+            column of the MSA is replaced by the unknown token with this
+            probability. If negative, the rate is drawn uniformly from [0, 1)
+            for the batch. If absent, no columns are dropped.
+
+    Args:
+        num_msa_edge_intermediate_features (int): Size M of the per-residue
+            projections whose outer product forms the MSA edge features.
+            Memory/compute scale with M**2. Default: 64.
+    """
+
+    def __init__(
+        self,
+        num_msa_edge_intermediate_features: int = 64,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        n_tokens = self.TOKEN_ENCODING.n_tokens
+        F = self.num_node_output_features
+        M = num_msa_edge_intermediate_features
+        self.num_msa_edge_intermediate_features = M
+        self.unknown_token_idx = self.TOKEN_ENCODING.token_to_idx[UNKNOWN_AA]
+
+        # One-hot MSA token -> per-sequence feature.
+        self.msa_token_embedding = nn.Linear(n_tokens, F, bias=False)
+        self.msa_token_norm = nn.LayerNorm(F)
+
+        # Node pathway (mean over the MSA of a per-sequence projection).
+        self.msa_node_embedding = nn.Linear(F, F, bias=True)
+        self.msa_node_norm = nn.LayerNorm(F)
+
+        # Edge pathway (sequence-averaged outer product of two projections).
+        self.msa_edge_first_embedding = nn.Linear(F, M, bias=True)
+        self.msa_edge_first_norm = nn.LayerNorm(M)
+        self.msa_edge_second_embedding = nn.Linear(F, M, bias=True)
+        self.msa_edge_second_norm = nn.LayerNorm(M)
+        self.msa_edge_down = nn.Linear(M * M, self.num_edge_output_features, bias=True)
+
+    def drop_msa_columns(self, msa: torch.Tensor, drop_rate: float) -> torch.Tensor:
+        """
+        Replace whole MSA columns with the unknown token (out of place).
+
+        Args:
+            msa (torch.Tensor): [B, N, L, T] - one-hot MSA.
+            drop_rate (float): Probability of dropping each column; if
+                negative, a rate is drawn uniformly from [0, 1).
+        Returns:
+            msa (torch.Tensor): [B, N, L, T] - MSA with columns dropped.
+        """
+        B, N, L, T = msa.shape
+        if drop_rate < 0:
+            drop_rate = float(torch.rand(1).item())
+        # Same column selection for every sequence (and batch element), as in
+        # the original implementation.
+        drop = (torch.rand(L, device=msa.device) < drop_rate)[None, None, :, None]
+        unknown = torch.zeros(T, device=msa.device, dtype=msa.dtype)
+        unknown[self.unknown_token_idx] = 1.0
+        return torch.where(drop, unknown, msa)
+
+    def featurize_edges(self, input_features: dict[str, Any]) -> dict[str, Any]:
+        """
+        Structural edge features (as in ProteinFeatures), plus the MSA edge
+        features "E_msa" [B, L, K, num_edge_output_features] and the (masked)
+        per-sequence MSA embedding "msa_features" [B, L, N, F]; the latter is
+        consumed (popped) by featurize_nodes.
+        """
+        if "msa" not in input_features:
+            raise ValueError("Input features must contain 'msa' key.")
+        edge_features = super().featurize_edges(input_features)
+        E_idx = edge_features["E_idx"]
+
+        msa = input_features["msa"].float()  # [B, N, L, T]
+        drop_rate = input_features.get("msa_column_drop_rate", None)
+        if drop_rate is not None:
+            msa = self.drop_msa_columns(msa, float(drop_rate))
+        B, N, L, _ = msa.shape
+        K = E_idx.shape[-1]
+
+        # [B, L, N, F]
+        msa_features = self.msa_token_norm(
+            self.msa_token_embedding(msa.permute(0, 2, 1, 3))
+        )
+        msa_features = msa_features * input_features["residue_mask"][
+            :, :, None, None
+        ].to(msa_features.dtype)
+
+        M = self.num_msa_edge_intermediate_features
+        msa_1 = self.msa_edge_first_norm(
+            self.msa_edge_first_embedding(msa_features)
+        )  # [B, L, N, M]
+        msa_2 = self.msa_edge_second_norm(
+            self.msa_edge_second_embedding(msa_features)
+        )  # [B, L, N, M]
+        msa_2 = gather_nodes(msa_2.reshape(B, L, N * M), E_idx).reshape(B, L, K, N, M)
+        msa_edges = torch.einsum("binh, bijnq -> bijqh", msa_1, msa_2) / N
+        E_msa = self.msa_edge_down(msa_edges.reshape(B, L, K, M * M))
+
+        edge_features["E_msa"] = E_msa
+        edge_features["msa_features"] = msa_features
+        return edge_features
+
+    def featurize_nodes(
+        self, input_features: dict[str, Any], edge_features: dict[str, Any]
+    ) -> dict[str, Any]:
+        """
+        MSA node features "V" [B, L, num_node_output_features].
+        """
+        msa_features = edge_features.pop("msa_features")
+        V = self.msa_node_norm(self.msa_node_embedding(msa_features)).mean(dim=-2)
+        return {"V": V}

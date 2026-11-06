@@ -7,6 +7,7 @@ from mpnn.model.layers.graph_embeddings import (
     ProteinFeatures,
     ProteinFeaturesLigand,
     ProteinFeaturesMembrane,
+    ProteinFeaturesMSA,
     ProteinFeaturesPSSM,
 )
 from mpnn.model.layers.message_passing import (
@@ -251,6 +252,41 @@ class ProteinMPNN(nn.Module):
 
         return graph_features
 
+    def embed_graph_features(
+        self, input_features: dict[str, Any], graph_features: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Embed the graph features into the initial node and edge states that are
+        fed to the encoder message passing. Subclasses can override this to
+        change how node/edge inputs are built (e.g. MSAMPNN).
+
+        Args:
+            input_features (dict): Input features.
+            graph_features (dict): Graph features.
+                - E (torch.Tensor): [B, L, K, self.num_edge_features]
+                - V (torch.Tensor, optional): [B, L, self.num_node_features]
+        Returns:
+            h_V (torch.Tensor): [B, L, self.hidden_dim] - initial node features.
+            h_E (torch.Tensor): [B, L, K, self.hidden_dim] - initial edge
+                features.
+        """
+        B, L, _, _ = graph_features["E"].shape
+
+        # Embed the node features.
+        if self.HAS_NODE_FEATURES:
+            if "V" not in graph_features:
+                raise ValueError("Graph features must contain 'V' key.")
+            h_V = self.W_v(graph_features["V"])
+        else:
+            h_V = torch.zeros(
+                (B, L, self.num_node_features), device=graph_features["E"].device
+            )
+
+        # Embed the edge features.
+        h_E = self.W_e(graph_features["E"])
+
+        return h_V, h_E
+
     def encode(
         self, input_features: dict[str, Any], graph_features: dict[str, Any]
     ) -> dict[str, Any]:
@@ -286,24 +322,9 @@ class ProteinMPNN(nn.Module):
         if "E_idx" not in graph_features:
             raise ValueError("Graph features must contain 'E_idx' key.")
 
-        B, L, _, _ = graph_features["E"].shape
-
-        # Embed the node features.
-        # h_V [B, L, self.num_node_features] - the embedding of the node
-        # features.
-        if self.HAS_NODE_FEATURES:
-            if "V" not in graph_features:
-                raise ValueError("Graph features must contain 'V' key.")
-            h_V = self.W_v(graph_features["V"])
-        else:
-            h_V = torch.zeros(
-                (B, L, self.num_node_features), device=graph_features["E"].device
-            )
-
-        # Embed the edge features.
-        # h_E [B, L, K, self.edge_features] - the embedding of the edge
-        # features.
-        h_E = self.W_e(graph_features["E"])
+        # Embed the node and edge features.
+        # h_V [B, L, self.hidden_dim], h_E [B, L, K, self.hidden_dim].
+        h_V, h_E = self.embed_graph_features(input_features, graph_features)
 
         # Gather the per-residue mask of the nearest neighbors.
         # mask_E [B, L, K] - the mask for the edges, gathered at the
@@ -2672,3 +2693,86 @@ class LigandMPNN(ProteinMPNN):
                         subgraph.
         """
         return super().forward(network_input)
+
+
+class MSAMPNN(ProteinMPNN):
+    """
+    MSA-aware ProteinMPNN (backbone-only).
+
+    The MSA is embedded by ProteinFeaturesMSA into node features (mean of a
+    per-sequence projection) and MSA edge features (sequence-averaged outer
+    product of two projections). The initial node state is the MSA node
+    features directly, and the initial edge state is a linear combination of
+    the embedded structural edge features and the MSA edge features:
+
+        h_V = V
+        h_E = edge_combine([W_e(E), E_msa])
+
+    This is equivalent to the original fused_mpnn "msa_mpnn" model, whose
+    checkpoints can be loaded with ``mpnn.utils.weights.load_legacy_weights``.
+    """
+
+    # The MSA node features are used directly as the initial node state (there
+    # is no extra node embedding layer, i.e. no W_v).
+    HAS_NODE_FEATURES = False
+
+    def __init__(
+        self,
+        num_node_features: int = 128,
+        num_edge_features: int = 128,
+        hidden_dim: int = 128,
+        num_encoder_layers: int = 3,
+        num_decoder_layers: int = 3,
+        num_neighbors: int = 48,
+        dropout_rate: float = 0.1,
+        num_positional_embeddings: int = 16,
+        min_rbf_mean: float = 2.0,
+        max_rbf_mean: float = 22.0,
+        num_rbf: int = 16,
+        num_msa_edge_intermediate_features: int = 64,
+        graph_featurization_module: ProteinFeaturesMSA | None = None,
+    ) -> None:
+        if not (num_node_features == num_edge_features == hidden_dim):
+            raise ValueError(
+                "MSAMPNN requires num_node_features == num_edge_features == "
+                "hidden_dim."
+            )
+        if graph_featurization_module is None:
+            graph_featurization_module = ProteinFeaturesMSA(
+                num_edge_output_features=num_edge_features,
+                num_node_output_features=num_node_features,
+                num_positional_embeddings=num_positional_embeddings,
+                min_rbf_mean=min_rbf_mean,
+                max_rbf_mean=max_rbf_mean,
+                num_rbf=num_rbf,
+                num_neighbors=num_neighbors,
+                num_msa_edge_intermediate_features=num_msa_edge_intermediate_features,
+            )
+        super().__init__(
+            num_node_features=num_node_features,
+            num_edge_features=num_edge_features,
+            hidden_dim=hidden_dim,
+            num_encoder_layers=num_encoder_layers,
+            num_decoder_layers=num_decoder_layers,
+            num_neighbors=num_neighbors,
+            dropout_rate=dropout_rate,
+            num_positional_embeddings=num_positional_embeddings,
+            min_rbf_mean=min_rbf_mean,
+            max_rbf_mean=max_rbf_mean,
+            num_rbf=num_rbf,
+            graph_featurization_module=graph_featurization_module,
+        )
+        # Combine structural and MSA edge features.
+        self.edge_combine = nn.Linear(2 * hidden_dim, hidden_dim, bias=True)
+
+    def embed_graph_features(
+        self, input_features: dict[str, Any], graph_features: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        for key in ("V", "E", "E_msa"):
+            if key not in graph_features:
+                raise ValueError(f"Graph features must contain '{key}' key.")
+        h_V = graph_features["V"]
+        h_E = self.edge_combine(
+            torch.cat([self.W_e(graph_features["E"]), graph_features["E_msa"]], dim=-1)
+        )
+        return h_V, h_E

@@ -2460,8 +2460,9 @@ class ProteinFeaturesMSA(ProteinFeatures):
     them with "E_msa" (see MSAMPNN).
 
     Input features used (in addition to those of ProteinFeatures):
-        - msa (torch.Tensor): [B, N, L, T] - one-hot MSA, T =
-            TOKEN_ENCODING.n_tokens. By convention the first row is the
+        - msa (torch.Tensor): [B, N, L, T] one-hot MSA (T =
+            TOKEN_ENCODING.n_tokens), or [B, N, L] integer token indices (the
+            compact form produced by the data pipeline). By convention the first row is the
             query/wild-type row; callers are expected to have already blanked it
             out (set to the unknown token) as the original model does.
         - msa_column_drop_rate (float, optional): if given and >= 0, every
@@ -2535,7 +2536,11 @@ class ProteinFeaturesMSA(ProteinFeatures):
         edge_features = super().featurize_edges(input_features)
         E_idx = edge_features["E_idx"]
 
-        msa = input_features["msa"].float()  # [B, N, L, T]
+        msa = input_features["msa"]
+        if msa.ndim == 3:
+            # Compact form: integer token indices [B, N, L].
+            msa = torch.nn.functional.one_hot(msa.long(), self.TOKEN_ENCODING.n_tokens)
+        msa = msa.float()  # [B, N, L, T]
         drop_rate = input_features.get("msa_column_drop_rate", None)
         if drop_rate is not None:
             msa = self.drop_msa_columns(msa, float(drop_rate))

@@ -30,7 +30,13 @@ MPNN_DEFAULT_PADDING = {
     "bias": 0,
     "pair_bias": 0,
     "temperature": 1,
+    # MSA token indices [N, L]; padded rows/columns are the unknown token.
+    "msa": MPNN_TOKEN_ENCODING.token_to_idx[UNKNOWN_AA],
 }
+
+# Features whose first TWO dimensions (e.g. MSA depth N and sequence length L)
+# may vary across examples and are both padded.
+TWO_VARIABLE_DIM_FEATURES = ("msa",)
 
 
 class FeatureCollator:
@@ -105,6 +111,28 @@ class FeatureCollator:
                     )
 
                 ndim = ndims[0]
+
+                # Features with two variable leading dimensions (MSA: [N, L]).
+                if key in TWO_VARIABLE_DIM_FEATURES and ndim >= 2:
+                    pad_val = self.default_padding[key]
+                    if len({v.shape[2:] for v in values}) != 1:
+                        raise ValueError(
+                            f"Tensors for feature '{key}' have mismatched shapes "
+                            + f"beyond dimension 1: {[v.shape for v in values]}"
+                        )
+                    shape = (
+                        len(values),
+                        max(v.shape[0] for v in values),
+                        max(v.shape[1] for v in values),
+                        *values[0].shape[2:],
+                    )
+                    padded = torch.full(
+                        shape, pad_val, dtype=values[0].dtype, device=values[0].device
+                    )
+                    for i, v in enumerate(values):
+                        padded[i, : v.shape[0], : v.shape[1]] = v
+                    input_features[key] = padded
+                    continue
 
                 # Handle tensor collation and padding.
                 if ndim >= 1:

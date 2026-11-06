@@ -35,6 +35,7 @@ from mpnn.transforms.feature_aggregation.mpnn import (
 from mpnn.transforms.feature_aggregation.user_settings import (
     FeaturizeUserSettings,
 )
+from mpnn.transforms.msa import FeaturizeMSAFromPaths
 
 
 def TrainingRoute(transform: Transform) -> ConditionalRoute:
@@ -71,8 +72,10 @@ def build_mpnn_transform_pipeline(
 ) -> Compose:
     """Build the MPNN transform pipeline.
     Args:
-        model_type (str): Model type identifier to include in data. Must be
-            provided. Defaults to None.
+        model_type (str): Model type identifier to include in data. One of
+            "protein_mpnn", "ligand_mpnn", "msa_mpnn". Must be provided.
+            Defaults to None. For "msa_mpnn", MSA settings are read from the
+            data dict (see mpnn.transforms.msa.FeaturizeMSAFromPaths).
         occupancy_threshold_sidechain (float): Minimum occupancy to consider
             sidechain atoms as present in masks. Defaults to 0.5.
         occupancy_threshold_backbone (float): Minimum occupancy to consider
@@ -92,7 +95,11 @@ def build_mpnn_transform_pipeline(
     """
     # The explicit `is None` check is redundant at runtime (None is not in the tuple) but
     # lets mypy narrow model_type to `str` for the rest of the function.
-    if model_type is None or model_type not in ("protein_mpnn", "ligand_mpnn"):
+    if model_type is None or model_type not in (
+        "protein_mpnn",
+        "ligand_mpnn",
+        "msa_mpnn",
+    ):
         raise ValueError(f"Unsupported model_type: {model_type}")
 
     transforms = [
@@ -147,6 +154,11 @@ def build_mpnn_transform_pipeline(
         # Encode and featurize non-atomized tokens
         EncodeMPNNNonAtomizedTokens(occupancy_threshold=occupancy_threshold_sidechain),
         FeaturizeNonAtomizedTokens(),
+        # MSAMPNN specific featurization: the MSA (all-UNK if none is given)
+        ModelTypeRoute(
+            transform=FeaturizeMSAFromPaths(),
+            model_type="msa_mpnn",
+        ),
         # LigandMPNN specific featurization: featurize atomized tokens
         ModelTypeRoute(
             transform=FeaturizeAtomizedTokens(),

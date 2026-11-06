@@ -22,7 +22,7 @@ from mpnn.metrics.sequence_recovery import (
     InterfaceSequenceRecovery,
     SequenceRecovery,
 )
-from mpnn.model.mpnn import LigandMPNN, ProteinMPNN
+from mpnn.model.mpnn import MSAMPNN, LigandMPNN, ProteinMPNN
 from mpnn.pipelines.mpnn import build_mpnn_transform_pipeline
 from mpnn.transforms.feature_aggregation.token_encodings import MPNN_TOKEN_ENCODING
 from mpnn.utils.inference import (
@@ -59,15 +59,15 @@ class MPNNInferenceEngine:
 
         # allow null for checkpoint path when foundry-installed
         # TODO: Currently this assumes the model type is the key in the registered path. Rework needed
-        self.checkpoint_path = (
-            str(
-                REGISTERED_CHECKPOINTS[
-                    self.model_type.replace("_", "")
-                ].get_default_path()
-            )
-            if not checkpoint_path
-            else checkpoint_path
-        )
+        if not checkpoint_path:
+            registered = REGISTERED_CHECKPOINTS.get(self.model_type.replace("_", ""))
+            if registered is None:
+                raise ValueError(
+                    f"No registered default checkpoint for model_type "
+                    f"{self.model_type!r}; please provide checkpoint_path."
+                )
+            checkpoint_path = str(registered.get_default_path())
+        self.checkpoint_path = checkpoint_path
 
         # Determine the device (supports XPU, CUDA, and CPU).
         if device is None:
@@ -86,7 +86,7 @@ class MPNNInferenceEngine:
             self.device = torch.device("cpu")
 
         # Set up allowed model types.
-        self.allowed_model_types = {"protein_mpnn", "ligand_mpnn"}
+        self.allowed_model_types = {"protein_mpnn", "ligand_mpnn", "msa_mpnn"}
 
         # Validate the user configuration.
         self._validate_all()
@@ -172,6 +172,8 @@ class MPNNInferenceEngine:
             model = ProteinMPNN()
         elif self.model_type == "ligand_mpnn":
             model = LigandMPNN()
+        elif self.model_type == "msa_mpnn":
+            model = MSAMPNN()
         else:
             raise ValueError(f"Unsupported model_type: {self.model_type}")
 
@@ -362,6 +364,19 @@ class MPNNInferenceEngine:
             "repeat_sample_num": input_dict["repeat_sample_num"],
             "features_to_return": input_dict["features_to_return"],
         }
+        if self.model_type == "msa_mpnn":
+            # MSA user settings (all optional; no MSA means an all-unknown MSA).
+            for key in (
+                "msa_paths",
+                "msa_path",
+                "raw_msa_seqs_cutoff",
+                "sampled_msa_num_seqs",
+                "msa_column_drop_rate",
+                "blindly_trust_msa",
+            ):
+                data[key] = input_dict.get(key)
+            # Make MSA row subsampling reproducible with the sampling seed.
+            data["msa_seed"] = input_dict.get("seed")
 
         # Run the pipeline.
         pipeline_output = pipeline(data)

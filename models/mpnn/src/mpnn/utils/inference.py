@@ -71,6 +71,13 @@ MPNN_PER_INPUT_INFERENCE_DEFAULTS: dict[str, Any] = {
     "features_to_return": None,
     # Only applicable for LigandMPNN
     "atomize_side_chains": False,
+    # Only applicable for MSAMPNN. If no MSA is given, an all-unknown MSA is used.
+    "msa_paths": None,  # dict chain id -> a3m path (or "A:/x.a3m,B:/y.a3m")
+    "msa_path": None,  # a3m used for every chain (overridden by msa_paths)
+    "raw_msa_seqs_cutoff": 0,  # sequences to read from the top of each a3m; 0 = all
+    "sampled_msa_num_seqs": 0,  # rows (query + random others) to keep; 0 = all
+    "msa_column_drop_rate": 0.0,  # probability to drop each MSA column
+    "blindly_trust_msa": False,  # use the MSA without aligning it to the sequence
     # Design scope - if all None, design all residues
     "fixed_residues": None,
     "designed_residues": None,
@@ -141,7 +148,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model_type",
         type=str,
-        choices=["protein_mpnn", "ligand_mpnn"],
+        choices=["protein_mpnn", "ligand_mpnn", "msa_mpnn"],
         help="Model type to use.",
         default=MPNN_GLOBAL_INFERENCE_DEFAULTS["model_type"],
     )
@@ -370,6 +377,50 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
         default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["atomize_side_chains"],
     )
+    parser.add_argument(
+        "--msa_paths",
+        type=str,
+        help=(
+            "MSAMPNN only. Mapping from chain IDs to a3m paths, e.g. "
+            "'A:/path/chain_A.a3m,B:/path/chain_B.a3m' (or a JSON dict). Must "
+            "cover every chain. If neither --msa_paths nor --msa_path is given, "
+            "an all-unknown MSA is used."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_paths"],
+    )
+    parser.add_argument(
+        "--msa_path",
+        type=str,
+        help="MSAMPNN only. a3m used for all chains (overridden by --msa_paths).",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_path"],
+    )
+    parser.add_argument(
+        "--raw_msa_seqs_cutoff",
+        type=int,
+        help="MSAMPNN only. Sequences to read from the top of each a3m; 0 = all.",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["raw_msa_seqs_cutoff"],
+    )
+    parser.add_argument(
+        "--sampled_msa_num_seqs",
+        type=int,
+        help=(
+            "MSAMPNN only. Number of MSA rows (query + random others) to keep; "
+            "0 = all."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["sampled_msa_num_seqs"],
+    )
+    parser.add_argument(
+        "--msa_column_drop_rate",
+        type=float,
+        help="MSAMPNN only. Probability of dropping each MSA column (0 = none).",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_column_drop_rate"],
+    )
+    parser.add_argument(
+        "--blindly_trust_msa",
+        type=str2bool,
+        help="MSAMPNN only. Use MSAs as-is, without aligning them to the sequence.",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["blindly_trust_msa"],
+    )
 
     # ---------------- Design scope (mutually exclusive) ---------------- #
     design_group = parser.add_mutually_exclusive_group(required=False)
@@ -568,6 +619,35 @@ def parse_json_like(value: Any) -> Any:
     return value
 
 
+def parse_msa_paths(value: Any) -> dict[str, str] | None:
+    """Parse MSA paths into a {chain id: path} dict.
+
+    Accepts None, a dict (e.g. from JSON), a JSON dict string, or the legacy
+    'A:/path/a.a3m,B:/path/b.a3m' format.
+    """
+    if value is None or isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        raise TypeError("msa_paths must be a dict or a string.")
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("{"):
+        parsed = json.loads(value)
+        if not isinstance(parsed, dict):
+            raise TypeError("msa_paths JSON must be an object.")
+        return {str(k): str(v) for k, v in parsed.items()}
+    out: dict[str, str] = {}
+    for item in value.split(","):
+        chain, sep, path = item.partition(":")
+        if not sep or not chain.strip() or not path.strip():
+            raise ValueError(
+                f"Could not parse msa_paths entry {item!r}; expected 'CHAIN:PATH'."
+            )
+        out[chain.strip()] = path.strip()
+    return out
+
+
 def parse_list_like(value: str | None) -> list[Any] | None:
     """Parse list-like CLI strings into Python lists."""
     # First, try JSON-like parsing.
@@ -655,6 +735,13 @@ def cli_to_json(args: argparse.Namespace) -> dict[str, Any]:
                 "features_to_return": parse_json_like(args.features_to_return),
                 # Only applicable for LigandMPNN
                 "atomize_side_chains": args.atomize_side_chains,
+                # Only applicable for MSAMPNN
+                "msa_paths": parse_msa_paths(args.msa_paths),
+                "msa_path": args.msa_path,
+                "raw_msa_seqs_cutoff": args.raw_msa_seqs_cutoff,
+                "sampled_msa_num_seqs": args.sampled_msa_num_seqs,
+                "msa_column_drop_rate": args.msa_column_drop_rate,
+                "blindly_trust_msa": args.blindly_trust_msa,
                 # Design scope - if all None, design all residues
                 "fixed_residues": parse_list_like(args.fixed_residues),
                 "designed_residues": parse_list_like(args.designed_residues),
@@ -1056,6 +1143,37 @@ class MPNNInferenceInput:
                     )
 
     @staticmethod
+    def _validate_msa_settings(input_dict: dict[str, Any]) -> None:
+        """Validate the MSAMPNN-only settings (types and paths)."""
+        msa_paths = input_dict.get("msa_paths")
+        if msa_paths is not None:
+            if isinstance(msa_paths, str):
+                msa_paths = parse_msa_paths(msa_paths)
+                input_dict["msa_paths"] = msa_paths
+            if not isinstance(msa_paths, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in msa_paths.items()
+            ):
+                raise TypeError("msa_paths must map chain id strings to path strings.")
+        msa_path = input_dict.get("msa_path")
+        if msa_path is not None and not isinstance(msa_path, str):
+            raise TypeError("msa_path must be a string when provided.")
+        for key in ("raw_msa_seqs_cutoff", "sampled_msa_num_seqs"):
+            value = input_dict.get(key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise TypeError(f"{key} must be a non-negative integer when provided.")
+        rate = input_dict.get("msa_column_drop_rate")
+        if rate is not None:
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+                raise TypeError("msa_column_drop_rate must be numeric when provided.")
+            if rate > 1:
+                raise ValueError("msa_column_drop_rate must be <= 1.")
+        trust = input_dict.get("blindly_trust_msa")
+        if trust is not None and not isinstance(trust, bool):
+            raise TypeError("blindly_trust_msa must be a bool when provided.")
+
+    @staticmethod
     def _validate_scalar_user_settings(input_dict: dict[str, Any]) -> None:
         """
         Validate scalar user settings and related fields:
@@ -1063,6 +1181,9 @@ class MPNNInferenceInput:
         initialize_sequence_embedding_with_ground_truth,
         features_to_return, atomize_side_chains.
         """
+        # MSAMPNN settings.
+        MPNNInferenceInput._validate_msa_settings(input_dict)
+
         # Check type of structure_noise.
         if input_dict.get("structure_noise") is not None and not isinstance(
             input_dict["structure_noise"], (int, float)
@@ -1587,6 +1708,15 @@ class MPNNInferenceInput:
                 input_dict["name"] = Path(input_dict["structure_path"]).stem
             else:
                 input_dict["name"] = "unnamed"
+
+        # Make MSA paths absolute.
+        if input_dict.get("msa_paths"):
+            input_dict["msa_paths"] = {
+                chain: _absolute_path_or_none(path)
+                for chain, path in input_dict["msa_paths"].items()
+            }
+        if input_dict.get("msa_path"):
+            input_dict["msa_path"] = _absolute_path_or_none(input_dict["msa_path"])
 
         # Set repeat_sample_num from batch_size.
         input_dict["repeat_sample_num"] = input_dict["batch_size"]

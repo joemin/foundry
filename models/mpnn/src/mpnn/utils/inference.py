@@ -78,6 +78,7 @@ MPNN_PER_INPUT_INFERENCE_DEFAULTS: dict[str, Any] = {
     "sampled_msa_num_seqs": 0,  # rows (query + random others) to keep; 0 = all
     "msa_column_drop_rate": 0.0,  # probability to drop each MSA column
     "blindly_trust_msa": False,  # use the MSA without aligning it to the sequence
+    "msa_pairing": "paired",  # "paired" (rows matched by index) | "unpaired" (block-diagonal)
     # Design scope - if all None, design all residues
     "fixed_residues": None,
     "designed_residues": None,
@@ -416,6 +417,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_column_drop_rate"],
     )
     parser.add_argument(
+        "--msa_pairing",
+        type=str,
+        choices=["paired", "unpaired"],
+        help=(
+            "MSAMPNN only. How the chains' MSAs are combined. paired: rows are "
+            "matched by index across chains and truncated to the shallowest "
+            "MSA (fused_mpnn behavior). unpaired: block-diagonal stacking; "
+            "each chain keeps all its rows and other chains' columns are unknown."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_pairing"],
+    )
+    parser.add_argument(
         "--blindly_trust_msa",
         type=str2bool,
         help="MSAMPNN only. Use MSAs as-is, without aligning them to the sequence.",
@@ -742,6 +755,7 @@ def cli_to_json(args: argparse.Namespace) -> dict[str, Any]:
                 "sampled_msa_num_seqs": args.sampled_msa_num_seqs,
                 "msa_column_drop_rate": args.msa_column_drop_rate,
                 "blindly_trust_msa": args.blindly_trust_msa,
+                "msa_pairing": args.msa_pairing,
                 # Design scope - if all None, design all residues
                 "fixed_residues": parse_list_like(args.fixed_residues),
                 "designed_residues": parse_list_like(args.designed_residues),
@@ -1169,6 +1183,9 @@ class MPNNInferenceInput:
                 raise TypeError("msa_column_drop_rate must be numeric when provided.")
             if rate > 1:
                 raise ValueError("msa_column_drop_rate must be <= 1.")
+        pairing = input_dict.get("msa_pairing")
+        if pairing is not None and pairing not in ("paired", "unpaired"):
+            raise ValueError("msa_pairing must be 'paired' or 'unpaired'.")
         trust = input_dict.get("blindly_trust_msa")
         if trust is not None and not isinstance(trust, bool):
             raise TypeError("blindly_trust_msa must be a bool when provided.")

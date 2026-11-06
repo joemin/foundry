@@ -15,6 +15,7 @@ from mpnn.transforms.msa import (
     blank_query_row,
     build_user_msa,
     combine_chain_msas,
+    combine_chain_msas_unpaired,
     find_fuzzy_subarray,
     find_subarray,
     parse_a3m,
@@ -228,3 +229,44 @@ def test_msa_setting_validation_accepts_good_values():
             "blindly_trust_msa": False,
         }
     )
+
+
+def test_combine_chain_msas_unpaired_is_block_diagonal():
+    m1 = np.array([[A, C], [C, C], [D, D]])  # chain 1: depth 3, width 2
+    m2 = np.array([[A, A, A], [D, D, D]])  # chain 2: depth 2, width 3
+    out = combine_chain_msas_unpaired([m1, m2])
+    assert out.shape == (1 + 2 + 1, 5)  # blank query row + (3-1) + (2-1)
+    assert (out[0] == UNK_IDX).all()
+    assert out[1].tolist() == [C, C, UNK_IDX, UNK_IDX, UNK_IDX]
+    assert out[2].tolist() == [D, D, UNK_IDX, UNK_IDX, UNK_IDX]
+    assert out[3].tolist() == [UNK_IDX, UNK_IDX, D, D, D]
+
+
+def test_unpaired_never_shows_any_chain_query(tmp_path):
+    p = tmp_path / "x.a3m"
+    write_a3m(p, ["ACD", "AAD", "ADD"])
+    seqs = {"A": np.array([A, C, D]), "B": np.array([A, C, D])}
+    out = build_user_msa(seqs, msa_path=str(p), pairing="unpaired")
+    assert out.shape == (1 + 2 + 2, 6)
+    assert (out[0] == UNK_IDX).all()
+    # Each chain's query ("ACD") is absent; only the other rows appear.
+    assert [A, C, D] not in [r[:3].tolist() for r in out[1:]]
+    assert [A, C, D] not in [r[3:].tolist() for r in out[1:]]
+
+
+def test_paired_and_unpaired_agree_for_a_single_chain(tmp_path):
+    p = tmp_path / "x.a3m"
+    write_a3m(p, ["ACD", "AAD", "ADD", "CCD"])
+    seqs = {"A": np.array([A, C, D])}
+    paired = build_user_msa(seqs, msa_path=str(p), pairing="paired")
+    unpaired = build_user_msa(seqs, msa_path=str(p), pairing="unpaired")
+    assert np.array_equal(paired, unpaired)
+
+
+def test_bad_pairing_rejected(tmp_path):
+    seqs = {"A": np.array([A, C, D])}
+    with pytest.raises(ValueError, match="pairing"):
+        build_user_msa(seqs, pairing="diagonal")
+    with pytest.raises(ValueError, match="msa_pairing"):
+        MPNNInferenceInput._validate_msa_settings({"msa_pairing": "diagonal"})
+    MPNNInferenceInput._validate_msa_settings({"msa_pairing": "unpaired"})

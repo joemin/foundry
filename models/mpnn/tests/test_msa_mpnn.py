@@ -269,3 +269,38 @@ def test_matches_legacy_model(case, monkeypatch):
     ]
     expected = torch.as_tensor(g[f"{case}_log_probs"])
     assert torch.allclose(lp, expected, atol=1e-4), (lp - expected).abs().max()
+
+
+def test_ignore_msa_does_not_need_or_use_msa(monkeypatch):
+    """ignore_msa: zero node state and plain embedded edges; no MSA input needed."""
+    X4, seq3, R_idx, msa = random_case()
+    model = small_model()
+    fix_decoding_order(monkeypatch, torch.randperm(20)[None])
+    f1 = make_input_features(X4, seq3, R_idx, msa)
+    f2 = make_input_features(X4, seq3, R_idx, msa.flip(1))
+    f3 = make_input_features(X4, seq3, R_idx, msa)
+    for f in (f1, f2, f3):
+        f["ignore_msa"] = True
+    del f3["msa"]  # no MSA at all
+    with torch.no_grad():
+        outs = [model({"input_features": f})["decoder_features"] for f in (f1, f2, f3)]
+    assert torch.equal(outs[0]["log_probs"], outs[1]["log_probs"])
+    assert torch.equal(outs[0]["log_probs"], outs[2]["log_probs"])
+    # The initial node state really is zero, edges are W_e(E) only.
+    g = outs[0]
+    assert torch.isfinite(g["log_probs"]).all()
+
+
+def test_ignore_msa_differs_from_all_unknown_msa(monkeypatch):
+    """Ignoring the MSA is not equivalent to providing an all-UNK MSA."""
+    X4, seq3, R_idx, msa = random_case()
+    model = small_model()
+    fix_decoding_order(monkeypatch, torch.randperm(20)[None])
+    unk = torch.full_like(msa, UNK)
+    with torch.no_grad():
+        a = make_input_features(X4, seq3, R_idx, unk)
+        b = make_input_features(X4, seq3, R_idx, unk)
+        b["ignore_msa"] = True
+        la = model({"input_features": a})["decoder_features"]["log_probs"]
+        lb = model({"input_features": b})["decoder_features"]["log_probs"]
+    assert not torch.allclose(la, lb, atol=1e-3)

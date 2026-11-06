@@ -373,6 +373,7 @@ class MPNNInferenceEngine:
                 "sampled_msa_num_seqs",
                 "msa_column_drop_rate",
                 "blindly_trust_msa",
+                "msa_pairing",
             ):
                 data[key] = input_dict.get(key)
             # Make MSA row subsampling reproducible with the sampling seed.

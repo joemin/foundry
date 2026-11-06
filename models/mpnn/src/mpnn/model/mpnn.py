@@ -2708,6 +2708,10 @@ class MSAMPNN(ProteinMPNN):
         h_V = V
         h_E = edge_combine([W_e(E), E_msa])
 
+    With ``input_features["ignore_msa"]`` set, the MSA is not used at all:
+    ``h_V = 0`` and ``h_E = W_e(E)``. Training randomly ignores the MSA so the
+    model also works when no MSA is available.
+
     This is equivalent to the original fused_mpnn "msa_mpnn" model, whose
     checkpoints can be loaded with ``mpnn.utils.weights.load_legacy_weights``.
     """
@@ -2768,6 +2772,17 @@ class MSAMPNN(ProteinMPNN):
     def embed_graph_features(
         self, input_features: dict[str, Any], graph_features: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # The model was trained to also work without an MSA: with
+        # input_features["ignore_msa"] set, the node state is zero and the edge
+        # state is just the embedded structural edges (the MSA edge combination
+        # is skipped). This is NOT the same as providing an all-unknown MSA.
+        if input_features.get("ignore_msa", False):
+            B, L, _, _ = graph_features["E"].shape
+            h_V = torch.zeros(
+                (B, L, self.num_node_features), device=graph_features["E"].device
+            )
+            return h_V, self.W_e(graph_features["E"])
+
         for key in ("V", "E", "E_msa"):
             if key not in graph_features:
                 raise ValueError(f"Graph features must contain '{key}' key.")

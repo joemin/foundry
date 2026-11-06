@@ -147,6 +147,27 @@ def combine_chain_msas(chain_msas: list[np.ndarray]) -> np.ndarray:
     return np.concatenate([m[:depth] for m in chain_msas], axis=1)
 
 
+def combine_chain_msas_unpaired(chain_msas: list[np.ndarray]) -> np.ndarray:
+    """Stack per-chain MSAs block-diagonally (no pairing across chains).
+
+    Every chain keeps all of its own (non-query) rows at its own columns, with
+    the unknown token in all other chains' columns. Row 0 is a combined,
+    all-unknown query row (the queries themselves are never shown to the
+    model). The depth is 1 + the sum of the chains' (depth - 1).
+    """
+    L_total = sum(m.shape[1] for m in chain_msas)
+    blocks = [np.full((1, L_total), UNK_IDX, dtype=np.int64)]
+    offset = 0
+    for m in chain_msas:
+        width = m.shape[1]
+        if m.shape[0] > 1:
+            block = np.full((m.shape[0] - 1, L_total), UNK_IDX, dtype=np.int64)
+            block[:, offset : offset + width] = m[1:]
+            blocks.append(block)
+        offset += width
+    return np.concatenate(blocks, axis=0)
+
+
 def sample_msa_rows(
     msa: np.ndarray, num_seqs: int | None, rng: np.random.Generator | None
 ) -> np.ndarray:
@@ -178,6 +199,7 @@ def build_user_msa(
     raw_msa_seqs_cutoff: int | None = None,
     sampled_msa_num_seqs: int | None = None,
     blindly_trust_msa: bool = False,
+    pairing: str = "paired",
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
     """Build the (query-blanked) MSA ``[N, L]`` for a structure from user-provided
@@ -192,12 +214,17 @@ def build_user_msa(
         sampled_msa_num_seqs: afterwards, keep this many rows (query + random
             others) (None/0: all).
         blindly_trust_msa: use MSAs without aligning them to the chain sequence.
+        pairing: how chains' MSAs are combined: "paired" (fused_mpnn default:
+            rows matched by index across chains, truncated to the shallowest
+            depth) or "unpaired" (block-diagonal stacking, nothing truncated).
         rng: random generator for row subsampling.
     Returns:
         msa (np.ndarray): [N, L_total] int64 token indices; with no MSA given, a
             single all-UNK row (N=1).
     """
     L_total = sum(len(s) for s in chain_seqs.values())
+    if pairing not in ("paired", "unpaired"):
+        raise ValueError(f"pairing must be 'paired' or 'unpaired', got {pairing!r}")
     if not msa_paths and not msa_path:
         return np.full((1, L_total), UNK_IDX, dtype=np.int64)
 
@@ -217,7 +244,12 @@ def build_user_msa(
         chain_msas.append(
             align_msa_to_sequence(cache[path], seq, chain, trust=blindly_trust_msa)
         )
-    msa = combine_chain_msas(chain_msas)
+    if pairing == "paired":
+        msa = combine_chain_msas(chain_msas)
+    elif pairing == "unpaired":
+        msa = combine_chain_msas_unpaired(chain_msas)
+    else:
+        raise ValueError(f"pairing must be 'paired' or 'unpaired', got {pairing!r}")
     msa = sample_msa_rows(msa, sampled_msa_num_seqs, rng)
     return blank_query_row(msa)
 
@@ -230,10 +262,13 @@ class FeaturizeMSAFromPaths(Transform):
         msa_path (str): a3m used for all chains.
         raw_msa_seqs_cutoff (int), sampled_msa_num_seqs (int),
         blindly_trust_msa (bool), msa_column_drop_rate (float),
-        msa_seed (int).
+        msa_pairing (str: "paired" | "unpaired"), msa_seed (int).
     Adds to ``input_features``:
         msa (np.ndarray): [N, L] int64 token indices; with no MSA given, a
-            single all-UNK row.
+            single all-UNK placeholder row.
+        ignore_msa (bool): True if no MSA was given. The model then ignores
+            the MSA entirely (as it was trained to), which is not the same as
+            using an all-unknown MSA.
         msa_column_drop_rate (float): >= 0 enables whole-column dropout in the
             model (negative: random rate).
     """
@@ -269,8 +304,10 @@ class FeaturizeMSAFromPaths(Transform):
             raw_msa_seqs_cutoff=data.get("raw_msa_seqs_cutoff"),
             sampled_msa_num_seqs=data.get("sampled_msa_num_seqs"),
             blindly_trust_msa=bool(data.get("blindly_trust_msa", False)),
+            pairing=data.get("msa_pairing") or "paired",
             rng=rng,
         )
+        feats["ignore_msa"] = not (data.get("msa_paths") or data.get("msa_path"))
         # Columns are in chain order; scatter back to the residue order of the
         # MPNN features (they only differ if a chain's residues are not
         # contiguous).

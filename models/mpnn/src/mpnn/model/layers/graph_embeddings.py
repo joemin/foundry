@@ -2460,6 +2460,8 @@ class ProteinFeaturesMSA(ProteinFeatures):
     them with "E_msa" (see MSAMPNN).
 
     Input features used (in addition to those of ProteinFeatures):
+        - ignore_msa (bool, optional): if True, no MSA features are computed
+            (and "msa" is not needed); see MSAMPNN.
         - msa (torch.Tensor): [B, N, L, T] one-hot MSA (T =
             TOKEN_ENCODING.n_tokens), or [B, N, L] integer token indices (the
             compact form produced by the data pipeline). By convention the first row is the
@@ -2531,9 +2533,12 @@ class ProteinFeaturesMSA(ProteinFeatures):
         per-sequence MSA embedding "msa_features" [B, L, N, F]; the latter is
         consumed (popped) by featurize_nodes.
         """
+        edge_features = super().featurize_edges(input_features)
+        # If the MSA is ignored (see MSAMPNN), no MSA features are computed.
+        if input_features.get("ignore_msa", False):
+            return edge_features
         if "msa" not in input_features:
             raise ValueError("Input features must contain 'msa' key.")
-        edge_features = super().featurize_edges(input_features)
         E_idx = edge_features["E_idx"]
 
         msa = input_features["msa"]
@@ -2576,6 +2581,8 @@ class ProteinFeaturesMSA(ProteinFeatures):
         """
         MSA node features "V" [B, L, num_node_output_features].
         """
+        if input_features.get("ignore_msa", False):
+            return {}
         msa_features = edge_features.pop("msa_features")
         V = self.msa_node_norm(self.msa_node_embedding(msa_features)).mean(dim=-2)
         return {"V": V}

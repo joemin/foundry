@@ -129,15 +129,29 @@ def align_msa_to_sequence(
     return msa
 
 
-def combine_chain_msas(chain_msas: list[np.ndarray]) -> np.ndarray:
+def combine_chain_msas(
+    chain_msas: list[np.ndarray],
+    shuffle_rng: np.random.Generator | None = None,
+    warn: bool = True,
+) -> np.ndarray:
     """Concatenate per-chain MSAs along the residue axis.
 
     Rows are paired by row index; all MSAs are truncated to the shallowest depth
-    (this is the fused_mpnn behavior).
+    (this is the fused_mpnn inference behavior). If ``shuffle_rng`` is given, the
+    non-query rows of every chain are shuffled before truncating, which pairs
+    rows across chains at random (this is what the original MSA-MPNN training
+    data loader did).
     """
+    if shuffle_rng is not None:
+        shuffled = []
+        for m in chain_msas:
+            rest = m[1:].copy()
+            shuffle_rng.shuffle(rest)
+            shuffled.append(np.concatenate([m[:1], rest], axis=0))
+        chain_msas = shuffled
     depth = min(m.shape[0] for m in chain_msas)
     for m in chain_msas:
-        if m.shape[0] > depth:
+        if warn and m.shape[0] > depth:
             logger.warning(
                 "An MSA of depth %d is truncated to %d to combine it with a "
                 "shallower chain MSA.",
@@ -324,4 +338,116 @@ class FeaturizeMSAFromPaths(Transform):
         msa_in_residue_order[:, order] = msa
         feats["msa"] = msa_in_residue_order
         feats["msa_column_drop_rate"] = float(data.get("msa_column_drop_rate") or 0.0)
+        return data
+
+
+def _build_atomworks_msa_lookup() -> np.ndarray:
+    """Lookup from atomworks' MSA integer encoding to MPNN token indices.
+
+    The 20 standard amino acids map to their tokens; gaps, unknown, ambiguous,
+    rare and nucleotide codes map to UNK (like fused_mpnn's gaps/unknowns).
+    """
+    from atomworks.ml.transforms.msa._msa_constants import (
+        AMINO_ACID_ONE_LETTER_TO_INT,
+        MSA_INTEGER_TO_THREE_LETTER,
+    )
+
+    lut = np.full(max(MSA_INTEGER_TO_THREE_LETTER) + 1, UNK_IDX, dtype=np.int64)
+    for letter, integer in AMINO_ACID_ONE_LETTER_TO_INT.items():
+        if letter in _LETTER_TO_TOKEN:
+            lut[integer] = _LETTER_TO_TOKEN[letter]
+    return lut
+
+
+def msa_ints_to_tokens(msa: np.ndarray) -> np.ndarray:
+    """Convert an atomworks-encoded MSA of integers to MPNN token indices."""
+    return _build_atomworks_msa_lookup()[np.asarray(msa).astype(np.int64)]
+
+
+class FeaturizeMSAFromLoadedMSAs(Transform):
+    """Training/dataset route: build the MSAMPNN MSA feature from MSAs loaded by
+    atomworks' ``LoadPolymerMSAs`` (``data["polymer_msas_by_chain_id"]``).
+
+    For every chain the MSA columns of the resolved, non-atomized (MPNN)
+    residues are selected via ``R_idx`` (= ``within_chain_res_idx``, the
+    zero-indexed residue position within the full chain, which is the MSA
+    column). Chains without an MSA get a single all-unknown row (as in the
+    original training data loader). Chains are then combined according to
+    ``pairing`` and subsampled to ``n_msa`` rows.
+
+    Args:
+        n_msa: rows kept (query + random others); 0/None keeps all.
+        pairing: "paired" (rows paired across chains by index after shuffling
+            each chain's non-query rows (``shuffle_rows``), truncated to the
+            shallowest chain; this is what v38's training data loader did) or
+            "unpaired" (block-diagonal).
+        shuffle_rows: shuffle rows before pairing (random tie across chains).
+
+    Adds ``input_features["msa"]`` [N, L] token indices (query row blanked).
+    """
+
+    def __init__(
+        self,
+        n_msa: int | None = 1024,
+        pairing: str = "paired",
+        shuffle_rows: bool = True,
+    ):
+        if pairing not in ("paired", "unpaired"):
+            raise ValueError(f"pairing must be 'paired' or 'unpaired', got {pairing!r}")
+        self.n_msa = n_msa
+        self.pairing = pairing
+        self.shuffle_rows = shuffle_rows
+
+    def check_input(self, data: dict[str, Any]) -> None:
+        for key in ("atom_array", "input_features", "polymer_msas_by_chain_id"):
+            if key not in data:
+                raise KeyError(f"FeaturizeMSAFromLoadedMSAs requires '{key}' in data.")
+
+    def forward(self, data: dict[str, Any]) -> dict[str, Any]:
+        feats = data["input_features"]
+        chain_ids = residue_chain_ids(data["atom_array"])
+        R_idx = np.asarray(feats["R_idx"]).astype(np.int64)
+        assert len(chain_ids) == len(R_idx)
+
+        chain_msas = []
+        order = []
+        for chain in dict.fromkeys(chain_ids.tolist()):
+            rows = np.flatnonzero(chain_ids == chain)
+            order.append(rows)
+            L_c = len(rows)
+            entry = data["polymer_msas_by_chain_id"].get(chain)
+            if entry is None:
+                chain_msas.append(np.full((1, L_c), UNK_IDX, dtype=np.int64))
+                continue
+            tokens = msa_ints_to_tokens(entry["msa"])  # [N_c, L_chain_full]
+            cols = R_idx[rows]
+            if cols.min() < 0 or cols.max() >= tokens.shape[1]:
+                logger.warning(
+                    "MSA of chain %s has %d columns but residue indices reach %d; "
+                    "using an all-unknown MSA for it.",
+                    chain,
+                    tokens.shape[1],
+                    cols.max(),
+                )
+                chain_msas.append(np.full((1, L_c), UNK_IDX, dtype=np.int64))
+                continue
+            chain_msas.append(tokens[:, cols])
+
+        rng = np.random.default_rng()
+        if self.pairing == "paired":
+            msa = combine_chain_msas(
+                chain_msas,
+                shuffle_rng=rng if self.shuffle_rows else None,
+                warn=False,  # truncation is expected (and noisy) in training
+            )
+        else:
+            msa = combine_chain_msas_unpaired(chain_msas)
+        msa = sample_msa_rows(msa, self.n_msa, rng)
+        msa = blank_query_row(msa)
+
+        # Columns are in chain order; scatter back to the residue order.
+        order_idx = np.concatenate(order)
+        out = np.empty_like(msa)
+        out[:, order_idx] = msa
+        feats["msa"] = out
         return data

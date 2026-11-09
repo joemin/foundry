@@ -2768,8 +2768,22 @@ class MSAMPNN(ProteinMPNN):
         max_rbf_mean: float = 22.0,
         num_rbf: int = 16,
         num_msa_edge_intermediate_features: int = 64,
+        rate_ignore_msa: float = 0.25,
+        train_msa_column_drop_rate: float = -1.0,
         graph_featurization_module: ProteinFeaturesMSA | None = None,
     ) -> None:
+        """
+        Args:
+            rate_ignore_msa (float): While training, the probability (drawn once
+                per forward pass) of ignoring the MSA entirely, so that the
+                model also works without one. Default: 0.25 (original v38).
+            train_msa_column_drop_rate (float): While training, the MSA column
+                dropout rate. Negative (default) draws a random rate uniformly
+                from [0, 1) for every example (original v38); 0 disables it.
+            Both only apply in training mode and never override
+            ``ignore_msa`` / ``msa_column_drop_rate`` if already present in the
+            input features.
+        """
         if not (num_node_features == num_edge_features == hidden_dim):
             raise ValueError(
                 "MSAMPNN requires num_node_features == num_edge_features == "
@@ -2802,6 +2816,22 @@ class MSAMPNN(ProteinMPNN):
         )
         # Combine structural and MSA edge features.
         self.edge_combine = nn.Linear(2 * hidden_dim, hidden_dim, bias=True)
+
+        self.rate_ignore_msa = rate_ignore_msa
+        self.train_msa_column_drop_rate = train_msa_column_drop_rate
+
+    def forward(self, network_input: dict[str, Any]) -> dict[str, Any]:
+        """Same as ProteinMPNN.forward; in training mode, randomly ignores the
+        MSA and drops MSA columns (see __init__)."""
+        input_features = network_input["input_features"]
+        if self.training:
+            if "ignore_msa" not in input_features:
+                input_features["ignore_msa"] = bool(
+                    torch.rand(()).item() < self.rate_ignore_msa
+                )
+            if "msa_column_drop_rate" not in input_features:
+                input_features["msa_column_drop_rate"] = self.train_msa_column_drop_rate
+        return super().forward(network_input)
 
     def embed_graph_features(
         self, input_features: dict[str, Any], graph_features: dict[str, Any]

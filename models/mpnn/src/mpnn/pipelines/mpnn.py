@@ -27,6 +27,7 @@ from atomworks.ml.transforms.filters import (
     RemoveHydrogens,
     RemoveUnresolvedTokens,
 )
+from atomworks.ml.transforms.msa.msa import LoadPolymerMSAs
 from mpnn.transforms.feature_aggregation.mpnn import (
     EncodeMPNNNonAtomizedTokens,
     FeaturizeAtomizedTokens,
@@ -35,7 +36,7 @@ from mpnn.transforms.feature_aggregation.mpnn import (
 from mpnn.transforms.feature_aggregation.user_settings import (
     FeaturizeUserSettings,
 )
-from mpnn.transforms.msa import FeaturizeMSAFromPaths
+from mpnn.transforms.msa import FeaturizeMSAFromLoadedMSAs, FeaturizeMSAFromPaths
 
 
 def TrainingRoute(transform: Transform) -> ConditionalRoute:
@@ -69,6 +70,12 @@ def build_mpnn_transform_pipeline(
     train_structure_noise_default: float = 0.1,
     undesired_res_names: list[str] = AF3_EXCLUDED_LIGANDS,
     device: str | torch.device | None = None,
+    msa_source: str = "paths",
+    protein_msa_dirs: list[dict] | None = None,
+    raw_msa_seqs_cutoff: int = 1024,
+    n_msa: int = 1024,
+    msa_pairing: str = "paired",
+    shuffle_msa_rows: bool = True,
 ) -> Compose:
     """Build the MPNN transform pipeline.
     Args:
@@ -92,6 +99,24 @@ def build_mpnn_transform_pipeline(
             undesired and handle accordingly. Defaults to AF3_EXCLUDED_LIGANDS.
         device (str | torch.device, optional): Device to move tensors to.
             Defaults to None, which leads to default ConvertToTorch behavior.
+        msa_source (str): Only for "msa_mpnn". Where the MSA comes from:
+            - "paths": user-provided a3m files read from the data dict (the
+              inference route; see FeaturizeMSAFromPaths). No MSA given means
+              the MSA is ignored by the model.
+            - "atomworks": MSAs loaded by atomworks' LoadPolymerMSAs from
+              ``protein_msa_dirs`` (the training/dataset route; see
+              FeaturizeMSAFromLoadedMSAs).
+        protein_msa_dirs (list[dict], optional): MSA directories for the
+            "atomworks" route (atomworks' ``protein_msa_dirs`` format).
+        raw_msa_seqs_cutoff (int): "atomworks" route: sequences read from the
+            top of each MSA. Default: 1024 (original v38).
+        n_msa (int): "atomworks" route: rows kept after combining chains (query
+            plus random others). Default: 1024 (original v38).
+        msa_pairing (str): "atomworks" route: "paired" (rows paired across
+            chains after shuffling, truncated to the shallowest; original v38)
+            or "unpaired" (block-diagonal).
+        shuffle_msa_rows (bool): "atomworks" route: shuffle rows before
+            pairing (random tie across chains).
     """
     # The explicit `is None` check is redundant at runtime (None is not in the tuple) but
     # lets mypy narrow model_type to `str` for the rest of the function.
@@ -101,6 +126,26 @@ def build_mpnn_transform_pipeline(
         "msa_mpnn",
     ):
         raise ValueError(f"Unsupported model_type: {model_type}")
+
+    if msa_source not in ("paths", "atomworks"):
+        raise ValueError(
+            f"msa_source must be 'paths' or 'atomworks', got {msa_source!r}"
+        )
+    msa_transforms: list[Transform] = []
+    if model_type == "msa_mpnn":
+        if msa_source == "paths":
+            msa_transforms = [FeaturizeMSAFromPaths()]
+        else:
+            msa_transforms = [
+                LoadPolymerMSAs(
+                    protein_msa_dirs=protein_msa_dirs,
+                    max_msa_sequences=raw_msa_seqs_cutoff,
+                    use_paths_in_chain_info=False,
+                ),
+                FeaturizeMSAFromLoadedMSAs(
+                    n_msa=n_msa, pairing=msa_pairing, shuffle_rows=shuffle_msa_rows
+                ),
+            ]
 
     transforms = [
         AddData({"model_type": model_type}),
@@ -155,10 +200,7 @@ def build_mpnn_transform_pipeline(
         EncodeMPNNNonAtomizedTokens(occupancy_threshold=occupancy_threshold_sidechain),
         FeaturizeNonAtomizedTokens(),
         # MSAMPNN specific featurization: the MSA (all-UNK if none is given)
-        ModelTypeRoute(
-            transform=FeaturizeMSAFromPaths(),
-            model_type="msa_mpnn",
-        ),
+        *msa_transforms,
         # LigandMPNN specific featurization: featurize atomized tokens
         ModelTypeRoute(
             transform=FeaturizeAtomizedTokens(),

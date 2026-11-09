@@ -11,7 +11,7 @@ from mpnn.metrics.sequence_recovery import (
     InterfaceSequenceRecovery,
     SequenceRecovery,
 )
-from mpnn.model.mpnn import LigandMPNN, ProteinMPNN
+from mpnn.model.mpnn import MSAMPNN, LigandMPNN, ProteinMPNN
 from omegaconf import DictConfig
 
 ranked_logger = RankedLogger(__name__, rank_zero_only=True)
@@ -26,14 +26,18 @@ class MPNNTrainer(FabricTrainer):
         model_type: str,
         loss: DictConfig | dict | None = None,
         metrics: DictConfig | dict | None = None,
+        model_params: DictConfig | dict | None = None,
         **kwargs: Any,
     ) -> None:
         """
         See `FabricTrainer` for the additional initialization arguments.
 
         Args:
-            model_type (str): Type of model to use ("protein_mpnn" or
-                "ligand_mpnn").
+            model_type (str): Type of model to use ("protein_mpnn",
+                "ligand_mpnn" or "msa_mpnn").
+            model_params (DictConfig | dict | None): Keyword arguments for the
+                model constructor (e.g. MSAMPNN's rate_ignore_msa). If None,
+                the model defaults are used.
             loss (DictConfig | dict | None): Configuration for the loss
                 function. If None, default parameters will be used.
             metrics (DictConfig | dict | None): Configuration for the metrics.
@@ -42,6 +46,7 @@ class MPNNTrainer(FabricTrainer):
         super().__init__(**kwargs)
 
         self.model_type = model_type
+        self.model_params = dict(model_params) if model_params else {}
 
         # Metrics
         metrics = {
@@ -66,9 +71,11 @@ class MPNNTrainer(FabricTrainer):
 
             # Hard-coded model selection
             if self.model_type == "protein_mpnn":
-                model = ProteinMPNN()
+                model = ProteinMPNN(**self.model_params)
             elif self.model_type == "ligand_mpnn":
-                model = LigandMPNN()
+                model = LigandMPNN(**self.model_params)
+            elif self.model_type == "msa_mpnn":
+                model = MSAMPNN(**self.model_params)
             else:
                 raise ValueError(f"Invalid model type: {self.model_type}")
 

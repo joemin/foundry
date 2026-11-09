@@ -1,5 +1,6 @@
 #!/usr/bin/env -S /bin/sh -c '"$(dirname "$0")/../../../../.ipd/shebang/mpnn_exec.sh" "$0" "$@"'
 
+import os
 import sys
 from pathlib import Path
 
@@ -36,8 +37,48 @@ elif model_type == "ligand_mpnn":
     train_date_cutoff = "2022-12-16"
     clip_grad_max_norm = 1.0
     train_structure_noise_default = 0.1
+elif model_type == "msa_mpnn":
+    # Settings of the original MSA-MPNN (v38; msa-mpnn commit b3a906e).
+    batch_size = 2000  # BATCH_TOKENS; also caps the size of training assemblies
+    train_date_cutoff = "2024-01-01"  # DATE_CUTOFF (the dataset ends 2022-12-31)
+    clip_grad_max_norm = 1.0  # GRADIENT_NORM
+    train_structure_noise_default = 0.2  # BACKBONE_NOISE
 else:
     raise ValueError(f"Unknown model_type: {model_type}")
+
+# MSA-MPNN specifics (see mpnn.transforms.msa and mpnn.model.mpnn.MSAMPNN).
+# NOTE: these MSAs are not the TrRosetta a3m files the original v38 model used.
+msa_pipeline_args: dict = {}
+model_params: dict | None = None
+loss_params: dict | None = None
+if model_type == "msa_mpnn":
+    msa_pipeline_args = dict(
+        msa_source="atomworks",
+        protein_msa_dirs=[
+            {"dir": "/projects/msa/lab", "extension": ".a3m.gz", "directory_depth": 1},
+            {
+                "dir": "/projects/msa/mmseqs_gpu",
+                "extension": ".a3m.gz",
+                "directory_depth": 2,
+            },
+            {
+                "dir": "/projects/msa/hhblits",
+                "extension": ".a3m.gz",
+                "directory_depth": 2,
+            },
+        ],
+        raw_msa_seqs_cutoff=1024,  # RAW_MSA_SEQS_CUTOFF
+        n_msa=int(os.environ.get("MPNN_N_MSA", 1024)),  # SAMPLED_MSA_NUM_SEQS
+        msa_pairing="paired",  # v38: rows paired across chains at random
+    )
+    model_params = dict(
+        num_neighbors=48,  # NUM_NEIGHBORS
+        dropout_rate=0.1,  # DROPOUT
+        num_msa_edge_intermediate_features=64,  # MSA_FEATS
+        rate_ignore_msa=0.25,  # IGNORE_MSA_RATE (per forward pass)
+        train_msa_column_drop_rate=-1.0,  # random rate in [0, 1) per example
+    )
+    loss_params = dict(normalization_constant=2000.0)  # LOSS_TOKENS
 
 
 def create_noam_scheduler(
@@ -89,7 +130,15 @@ def get_num_tokens(df: pd.DataFrame, idx: int | list[int] | tuple[int, ...]) -> 
     return df.iloc[idx]["n_non_atomized_tokens"]
 
 
-# Common filters for MPNN datasets
+# Directory caching parsed structures (override with MPNN_CIF_CACHE_DIR).
+CIF_CACHE_DIR = os.environ.get(
+    "MPNN_CIF_CACHE_DIR", "/net/tukwila/akubaney/cifutils/cache"
+)
+
+# Common filters for MPNN datasets. NOTE: "n_prot == 1" is a per-row flag saying
+# the query polymer unit is a protein (not that the assembly has one chain);
+# training examples are whole processed assemblies, so multi-chain assemblies
+# are included.
 MPNN_FILTERS = [
     "resolution < 3.5 and ~method.str.contains('NMR')",
     "n_non_atomized_tokens >= 30",
@@ -104,8 +153,21 @@ MPNN_TRAIN_FILTERS = [
 ] + MPNN_FILTERS
 
 # Data loading setup
-train_path = "/projects/ml/datahub/dfs/mpnn/splits/2025_07_13/pn_units_df_train.parquet"
-val_path = "/projects/ml/datahub/dfs/mpnn/splits/2025_07_13/pn_units_df_val.parquet"
+# Defaults can be overridden with environment variables (e.g. for smoke tests).
+train_path = os.environ.get(
+    "MPNN_TRAIN_PARQUET",
+    "/projects/ml/datahub/dfs/mpnn/splits/2025_07_13/pn_units_df_train.parquet",
+)
+val_path = os.environ.get(
+    "MPNN_VAL_PARQUET",
+    "/projects/ml/datahub/dfs/mpnn/splits/2025_07_13/pn_units_df_val.parquet",
+)
+NUM_WORKERS = int(os.environ.get("MPNN_NUM_WORKERS", 12))
+TRAIN_EXAMPLES_PER_EPOCH = int(os.environ.get("MPNN_TRAIN_EXAMPLES_PER_EPOCH", 20000))
+VAL_EXAMPLES_PER_EPOCH = int(os.environ.get("MPNN_VAL_EXAMPLES_PER_EPOCH", 100))
+MAX_EPOCHS = int(os.environ.get("MPNN_MAX_EPOCHS", 500))
+ACCELERATOR = os.environ.get("MPNN_ACCELERATOR", "gpu")
+PRECISION = os.environ.get("MPNN_PRECISION", "bf16-mixed")
 
 # Load datasets
 train_df = pd.read_parquet(train_path)
@@ -117,9 +179,14 @@ train_pipeline = build_mpnn_transform_pipeline(
     is_inference=False,
     minimal_return=True,
     train_structure_noise_default=train_structure_noise_default,
+    **msa_pipeline_args,
 )
 inference_pipeline = build_mpnn_transform_pipeline(
-    model_type=model_type, is_inference=True, minimal_return=True
+    model_type=model_type,
+    is_inference=True,
+    minimal_return=True,
+    # Validation: deterministic (unshuffled) row pairing.
+    **({**msa_pipeline_args, "shuffle_msa_rows": False} if msa_pipeline_args else {}),
 )
 
 # Create train dataset with fallback
@@ -140,7 +207,7 @@ train_structural_dataset = StructuralDatasetWrapper(
         **STANDARD_PARSER_ARGS,
         "load_from_cache": True,
         "save_to_cache": True,
-        "cache_dir": "/net/tukwila/akubaney/cifutils/cache",
+        "cache_dir": CIF_CACHE_DIR,
     },
 )
 
@@ -161,7 +228,7 @@ train_fallback_dataset = StructuralDatasetWrapper(
         **STANDARD_PARSER_ARGS,
         "load_from_cache": True,
         "save_to_cache": True,
-        "cache_dir": "/net/tukwila/akubaney/cifutils/cache",
+        "cache_dir": CIF_CACHE_DIR,
     },
 )
 
@@ -187,7 +254,7 @@ train_sampler = DistributedMixedSampler(
     ],
     num_replicas=1,
     rank=0,
-    n_examples_per_epoch=20000,
+    n_examples_per_epoch=TRAIN_EXAMPLES_PER_EPOCH,
 )
 
 train_fallback_sampler = WeightedRandomSampler(
@@ -231,7 +298,7 @@ val_structural_dataset = StructuralDatasetWrapper(
         **STANDARD_PARSER_ARGS,
         "load_from_cache": True,
         "save_to_cache": True,
-        "cache_dir": "/net/tukwila/akubaney/cifutils/cache",
+        "cache_dir": CIF_CACHE_DIR,
     },
 )
 
@@ -252,7 +319,7 @@ val_sampler = DistributedMixedSampler(
     ],
     num_replicas=1,
     rank=0,
-    n_examples_per_epoch=100,
+    n_examples_per_epoch=VAL_EXAMPLES_PER_EPOCH,
 )
 
 # Create collator
@@ -262,7 +329,7 @@ collator = TokenBudgetAwareFeatureCollator(max_tokens_with_padding=batch_size)
 train_loader = DataLoader(
     train_dataset_with_fallback,
     batch_sampler=batched_train_sampler,
-    num_workers=12,
+    num_workers=NUM_WORKERS,
     collate_fn=collator,
 )
 
@@ -270,13 +337,13 @@ val_loaders = {
     "test_val": DataLoader(
         val_structural_dataset,
         sampler=val_sampler,
-        num_workers=12,
+        num_workers=NUM_WORKERS,
         collate_fn=collator,
     )
 }
 
 # Create output directory for logs and checkpoints
-output_dir = Path(f"./mpnn_output_{model_type}")
+output_dir = Path(os.environ.get("MPNN_OUTPUT_DIR", f"./mpnn_output_{model_type}"))
 output_dir.mkdir(exist_ok=True)
 
 # Create CSV logging callback
@@ -287,13 +354,15 @@ csv_callback = StoreValidationMetricsInDFCallback(
 # Create trainer with minimal configuration for testing
 trainer = MPNNTrainer(
     model_type=model_type,
-    accelerator="gpu",
+    accelerator=ACCELERATOR,
     devices_per_node=1,
-    max_epochs=500,
+    max_epochs=MAX_EPOCHS,
     output_dir=output_dir,
     callbacks=[csv_callback],
-    precision="bf16-mixed",
+    precision=PRECISION,  # default bf16-mixed (v38 used fp16 AMP)
     clip_grad_max_norm=clip_grad_max_norm,
+    model_params=model_params,
+    loss=loss_params,
 )
 
 # Create minimal train_cfg for optimizer and scheduler construction

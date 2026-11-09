@@ -2481,9 +2481,14 @@ class ProteinFeaturesMSA(ProteinFeatures):
     def __init__(
         self,
         num_msa_edge_intermediate_features: int = 64,
+        msa_edge_chunk_size: int | None = 8,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        # Number of neighbors processed at once when building the MSA edge
+        # features (a memory/speed trade-off only; the result is identical).
+        # None processes all neighbors at once.
+        self.msa_edge_chunk_size = msa_edge_chunk_size
         n_tokens = self.TOKEN_ENCODING.n_tokens
         F = self.num_node_output_features
         M = num_msa_edge_intermediate_features
@@ -2509,22 +2514,74 @@ class ProteinFeaturesMSA(ProteinFeatures):
         """
         Replace whole MSA columns with the unknown token (out of place).
 
+        As in the original implementation, every example in the batch gets its
+        own column selection and, if ``drop_rate`` is negative, its own rate
+        drawn uniformly from [0, 1).
+
         Args:
             msa (torch.Tensor): [B, N, L, T] - one-hot MSA.
             drop_rate (float): Probability of dropping each column; if
-                negative, a rate is drawn uniformly from [0, 1).
+                negative, a rate is drawn uniformly from [0, 1) per example.
         Returns:
             msa (torch.Tensor): [B, N, L, T] - MSA with columns dropped.
         """
         B, N, L, T = msa.shape
         if drop_rate < 0:
-            drop_rate = float(torch.rand(1).item())
-        # Same column selection for every sequence (and batch element), as in
-        # the original implementation.
-        drop = (torch.rand(L, device=msa.device) < drop_rate)[None, None, :, None]
+            rates = torch.rand(B, device=msa.device)
+        else:
+            rates = torch.full((B,), float(drop_rate), device=msa.device)
+        # The same columns are dropped in every sequence of an example.
+        drop = (torch.rand(B, L, device=msa.device) < rates[:, None])[:, None, :, None]
         unknown = torch.zeros(T, device=msa.device, dtype=msa.dtype)
         unknown[self.unknown_token_idx] = 1.0
         return torch.where(drop, unknown, msa)
+
+    def _msa_edge_chunk(
+        self, msa_1: torch.Tensor, msa_2: torch.Tensor, E_idx: torch.Tensor
+    ) -> torch.Tensor:
+        """MSA edge features for the neighbors in ``E_idx`` [B, L, k]."""
+        B, L, N, M = msa_1.shape
+        k = E_idx.shape[-1]
+        msa_2_nbrs = gather_nodes(msa_2.reshape(B, L, N * M), E_idx).reshape(
+            B, L, k, N, M
+        )
+        edges = torch.einsum("binh, bijnq -> bijqh", msa_1, msa_2_nbrs) / N
+        return self.msa_edge_down(edges.reshape(B, L, k, M * M))
+
+    def compute_msa_edge_features(
+        self, msa_1: torch.Tensor, msa_2: torch.Tensor, E_idx: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Sequence-averaged outer product of the two MSA projections, for every
+        neighbor, followed by the down projection.
+
+        The straightforward computation materializes a [B, L, K, N, M] tensor
+        (MSA depth N times the number of neighbors K, i.e. tens of GB for
+        realistic inputs). Here the neighbors are processed in chunks of
+        ``msa_edge_chunk_size`` (recomputed in the backward pass when training),
+        which gives identical results with bounded memory.
+
+        Args:
+            msa_1 (torch.Tensor): [B, L, N, M] - first MSA projection.
+            msa_2 (torch.Tensor): [B, L, N, M] - second MSA projection.
+            E_idx (torch.Tensor): [B, L, K] - neighbor indices.
+        Returns:
+            E_msa (torch.Tensor): [B, L, K, num_edge_output_features]
+        """
+        K = E_idx.shape[-1]
+        chunk = self.msa_edge_chunk_size or K
+        outputs = []
+        for start in range(0, K, chunk):
+            idx = E_idx[:, :, start : start + chunk]
+            if torch.is_grad_enabled() and msa_1.requires_grad:
+                outputs.append(
+                    torch.utils.checkpoint.checkpoint(
+                        self._msa_edge_chunk, msa_1, msa_2, idx, use_reentrant=False
+                    )
+                )
+            else:
+                outputs.append(self._msa_edge_chunk(msa_1, msa_2, idx))
+        return torch.cat(outputs, dim=2)
 
     def featurize_edges(self, input_features: dict[str, Any]) -> dict[str, Any]:
         """
@@ -2550,7 +2607,6 @@ class ProteinFeaturesMSA(ProteinFeatures):
         if drop_rate is not None:
             msa = self.drop_msa_columns(msa, float(drop_rate))
         B, N, L, _ = msa.shape
-        K = E_idx.shape[-1]
 
         # [B, L, N, F]
         msa_features = self.msa_token_norm(
@@ -2560,16 +2616,13 @@ class ProteinFeaturesMSA(ProteinFeatures):
             :, :, None, None
         ].to(msa_features.dtype)
 
-        M = self.num_msa_edge_intermediate_features
         msa_1 = self.msa_edge_first_norm(
             self.msa_edge_first_embedding(msa_features)
         )  # [B, L, N, M]
         msa_2 = self.msa_edge_second_norm(
             self.msa_edge_second_embedding(msa_features)
         )  # [B, L, N, M]
-        msa_2 = gather_nodes(msa_2.reshape(B, L, N * M), E_idx).reshape(B, L, K, N, M)
-        msa_edges = torch.einsum("binh, bijnq -> bijqh", msa_1, msa_2) / N
-        E_msa = self.msa_edge_down(msa_edges.reshape(B, L, K, M * M))
+        E_msa = self.compute_msa_edge_features(msa_1, msa_2, E_idx)
 
         edge_features["E_msa"] = E_msa
         edge_features["msa_features"] = msa_features

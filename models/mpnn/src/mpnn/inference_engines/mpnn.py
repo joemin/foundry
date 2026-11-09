@@ -17,6 +17,7 @@ from mpnn._core.metrics.metric import MetricManager
 from mpnn._core.utils.ddp import RankedLogger
 from mpnn.checkpoints import REGISTERED_CHECKPOINTS
 from mpnn.collate.feature_collator import FeatureCollator
+from mpnn.experts import build_expert_mixer, msa_freqs_from_user_msas
 from mpnn.metrics.nll import MPNNConfidence, MPNNLigandInterfaceConfidence
 from mpnn.metrics.sequence_recovery import (
     InterfaceSequenceRecovery,
@@ -25,6 +26,7 @@ from mpnn.metrics.sequence_recovery import (
 from mpnn.model.mpnn import MSAMPNN, LigandMPNN, ProteinMPNN
 from mpnn.pipelines.mpnn import build_mpnn_transform_pipeline
 from mpnn.transforms.feature_aggregation.token_encodings import MPNN_TOKEN_ENCODING
+from mpnn.transforms.msa import residue_chain_ids, split_by_chain
 from mpnn.utils.inference import (
     MPNN_GLOBAL_INFERENCE_DEFAULTS,
     MPNNInferenceInput,
@@ -308,6 +310,60 @@ class MPNNInferenceEngine:
 
         return results
 
+    def _build_expert_mixer(
+        self,
+        input_dict: dict[str, Any],
+        input_features: dict[str, Any],
+        atom_array: AtomArray,
+    ):
+        """Build the product-of-experts mixer for this input (or None)."""
+        names = input_dict.get("additional_experts") or []
+        lambdas = input_dict.get("additional_expert_lambdas") or []
+        if not names or not any(x > 0 for x in lambdas):
+            return None
+
+        S = input_features["S"]
+        chain_labels = input_features["chain_labels"]
+        msa_freqs_by_chain = None
+        if "msa" in names:
+            chain_ids = residue_chain_ids(atom_array)
+            chain_seqs = split_by_chain(S[0].cpu().numpy(), chain_ids)
+            freqs = msa_freqs_from_user_msas(
+                chain_seqs,
+                msa_paths=input_dict.get("msa_paths"),
+                msa_path=input_dict.get("msa_path"),
+                raw_msa_seqs_cutoff=input_dict.get("raw_msa_seqs_cutoff"),
+                # The MSA-MPNN model subsamples rows itself; fused_mpnn only
+                # subsampled the expert's MSA for the other model types.
+                sampled_msa_num_seqs=(
+                    None
+                    if self.model_type == "msa_mpnn"
+                    else input_dict.get("sampled_msa_num_seqs")
+                ),
+                remove_wt_from_msa=input_dict.get("remove_wt_from_msa", True),
+                blindly_trust_msa=bool(input_dict.get("blindly_trust_msa", False)),
+                rng=None,
+            )
+            # Split the concatenated (chain order) frequencies by chain label.
+            msa_freqs_by_chain = {}
+            offset = 0
+            for chain, seq in chain_seqs.items():
+                label = int(chain_labels[0][np.flatnonzero(chain_ids == chain)[0]])
+                msa_freqs_by_chain[label] = freqs[offset : offset + len(seq)]
+                offset += len(seq)
+
+        return build_expert_mixer(
+            list(names),
+            [float(x) for x in lambdas],
+            S=S,
+            chain_labels=chain_labels,
+            pdb_id=input_dict.get("name"),
+            checkpoint_esm=input_dict.get("checkpoint_esm"),
+            esm_cache_dir=input_dict.get("esm_cache_dir"),
+            msa_freqs_by_chain=msa_freqs_by_chain,
+            device=self.device,
+        )
+
     def _run_batch(
         self,
         atom_array: AtomArray,
@@ -384,6 +440,13 @@ class MPNNInferenceEngine:
 
         # Construct the collated network input.
         network_input = collator([pipeline_output])
+
+        # Product of experts (optional): mixed into the logits while decoding.
+        mixer = self._build_expert_mixer(
+            input_dict, network_input["input_features"], pipeline_output["atom_array"]
+        )
+        if mixer is not None:
+            network_input["input_features"]["expert_mixer"] = mixer
 
         # Run the model forward pass.
         with torch.no_grad():

@@ -304,3 +304,66 @@ def test_ignore_msa_differs_from_all_unknown_msa(monkeypatch):
         la = model({"input_features": a})["decoder_features"]["log_probs"]
         lb = model({"input_features": b})["decoder_features"]["log_probs"]
     assert not torch.allclose(la, lb, atol=1e-3)
+
+
+SAMPLING_GOLDEN = (
+    Path(__file__).parent / "data" / "msa_mpnn" / "legacy_sampling_golden.npz"
+)
+
+
+@needs_ckpt
+def test_autoregressive_sampling_with_experts_matches_legacy(tmp_path, monkeypatch):
+    """1LVM (221 residues): auto-regressive sampling with the MSA and wild-type-ESM
+    experts equals the original fused_mpnn ``sample()`` (identical sequence at
+    near-zero temperature; mixed log probabilities to ~1e-5)."""
+    from mpnn.experts import ExpertMixer, MSAExpert, WTESMExpert
+
+    g = np.load(SAMPLING_GOLDEN, allow_pickle=True)
+    L = g["S"].shape[1]
+    legacy_to_new = torch.tensor([T2I[t] for t in legacy_token_order])
+    new_cols = [legacy_token_order.index(a) for a in token_order]
+    leg_cols = [token_order.index(a) for a in legacy_token_order]
+
+    model = MSAMPNN(num_neighbors=48, dropout_rate=0.0).eval()
+    load_legacy_weights(model, str(LEGACY_CKPT))
+
+    # Experts from the golden inputs (the ESM logit cache, as fused_mpnn wrote it).
+    torch.save(torch.as_tensor(g["wt_esm_cache"]), tmp_path / "1lvm_0.pt")
+    seq_tokens = legacy_to_new[torch.as_tensor(g["S"])]
+    labels = torch.as_tensor(g["chain_labels"])
+    wt = WTESMExpert(
+        seq_tokens[0].tolist(), "1lvm", 0, esm_cache_dir=str(tmp_path), device="cpu"
+    )
+    msa_expert = MSAExpert(np.asarray(g["msa_freqs_legacy"])[:, new_cols])
+    mixer = ExpertMixer(
+        {"wt_esm": {0: wt}, "msa": {0: msa_expert}},
+        {"wt_esm": float(g["lam_wt"]), "msa": float(g["lam_msa"])},
+        labels,
+    )
+
+    msa = legacy_to_new[torch.as_tensor(g["msa_legacy"])]
+    feats = make_input_features(
+        g["X"], [token_order[t] for t in seq_tokens[0]], g["R_idx"], msa, drop_rate=0.0
+    )
+    unk_bias = torch.zeros(1, L, N_TOK)
+    unk_bias[..., UNK] = -1e8  # omit UNK, as the inference engine does by default
+    feats.update(
+        decode_type="auto_regressive",
+        temperature=torch.full((1, L), 1e-6),
+        bias=unk_bias,
+        expert_mixer=mixer,
+    )
+    fix_decoding_order(monkeypatch, g["decoding_order"])
+    torch.manual_seed(0)
+    with torch.no_grad():
+        out = model({"input_features": feats})["decoder_features"]
+
+    sampled_legacy_order = torch.tensor(
+        [legacy_token_order.index(token_order[t]) for t in out["S_sampled"][0].tolist()]
+    )
+    assert torch.equal(sampled_legacy_order, torch.as_tensor(g["legacy_S_sampled"][0]))
+    log_probs = torch.log_softmax(out["logits"], -1)[..., leg_cols]
+    expected = torch.as_tensor(g["legacy_log_probs_mixed"])
+    assert torch.allclose(log_probs, expected, atol=1e-4), (
+        (log_probs - expected).abs().max()
+    )

@@ -890,6 +890,33 @@ class ProteinMPNN(nn.Module):
 
         return h_EXV_encoder_anti_causal, mask_E, h_S
 
+    def mix_experts(
+        self,
+        logits: torch.Tensor,
+        i: torch.Tensor,
+        input_features: dict[str, Any],
+    ) -> torch.Tensor:
+        """
+        Optionally mix the logits at the current decoding index with expert
+        log probabilities (product of experts).
+
+        If ``input_features["expert_mixer"]`` is set (see
+        ``mpnn.experts.ExpertMixer``), the logits become ``lambda_mpnn *
+        log_softmax(logits) + sum_e lambda_e * logp_e``; otherwise they are
+        returned unchanged.
+
+        Args:
+            logits (torch.Tensor): [B, 1, self.vocab_size] - model logits.
+            i (torch.Tensor): [B, 1] - residue indices being decoded.
+            input_features (dict): Input features.
+        Returns:
+            logits (torch.Tensor): [B, 1, self.vocab_size] - mixed logits.
+        """
+        mixer = input_features.get("expert_mixer")
+        if mixer is None:
+            return logits
+        return mixer(logits, i)
+
     def logits_to_sample(
         self,
         logits: torch.Tensor,
@@ -1669,17 +1696,24 @@ class ProteinMPNN(nn.Module):
                         h_V_decoder_i,
                     )
 
+            # logits_step_i [B, 1, self.vocab_size] - the model's logits for the
+            # residue at the current decoding index, optionally mixed with
+            # expert log probabilities (product of experts).
+            logits_step_i = self.mix_experts(
+                self.W_out(h_V_decoder_stack[-1][batch_idx, i]), i, input_features
+            )
+
             if input_features["symmetry_equivalence_group"] is None:
                 # logits_i [B, 1, self.vocab_size] - the logits for the
                 # residue at the current decoding index, computed from the
                 # decoded node features.
-                logits_i = self.W_out(h_V_decoder_stack[-1][batch_idx, i])
+                logits_i = logits_step_i
             else:
                 # logits_i [B, 1, self.vocab_size] - the logits for the
                 # residue at the current decoding index, computed from the
                 # decoded node features, aggregated across symmetry groups,
                 # weighted by the symmetry weights.
-                logits_i += self.W_out(h_V_decoder_stack[-1][batch_idx, i]) * (
+                logits_i += logits_step_i * (
                     1.0
                     if symmetry_weight_i is None
                     else symmetry_weight_i.unsqueeze(-1)

@@ -254,6 +254,19 @@ def build_user_msa(
     return blank_query_row(msa)
 
 
+def residue_chain_ids(atom_array) -> np.ndarray:
+    """Chain id (as the user knows it) of every non-atomized (MPNN) residue, in
+    the same order as the MPNN input features."""
+    non_atomized = atom_array[~atom_array.atomize]
+    residue_level = non_atomized[get_token_starts(non_atomized)]
+    return np.asarray(residue_level.chain_id)
+
+
+def split_by_chain(values: np.ndarray, chain_ids: np.ndarray) -> dict[str, np.ndarray]:
+    """Group per-residue ``values`` by chain id (ordered by first appearance)."""
+    return {c: values[chain_ids == c] for c in dict.fromkeys(chain_ids.tolist())}
+
+
 class FeaturizeMSAFromPaths(Transform):
     """Add the MSA input feature for MSAMPNN from user-provided a3m files.
 
@@ -284,16 +297,11 @@ class FeaturizeMSAFromPaths(Transform):
 
         # Chain id (as the user knows it) of every non-atomized residue, in the
         # same order as the MPNN features.
-        non_atomized = atom_array[~atom_array.atomize]
-        residue_level = non_atomized[get_token_starts(non_atomized)]
-        chain_ids = np.asarray(residue_level.chain_id)
+        chain_ids = residue_chain_ids(atom_array)
         S = np.asarray(feats["S"])
         assert len(chain_ids) == len(S)
 
-        # Ordered chains (residues of a chain are contiguous in the array).
-        chain_seqs: dict[str, np.ndarray] = {}
-        for chain in dict.fromkeys(chain_ids.tolist()):
-            chain_seqs[chain] = S[chain_ids == chain]
+        chain_seqs = split_by_chain(S, chain_ids)
 
         seed = data.get("msa_seed")
         rng = np.random.default_rng(seed) if seed is not None else None

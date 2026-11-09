@@ -78,6 +78,12 @@ MPNN_PER_INPUT_INFERENCE_DEFAULTS: dict[str, Any] = {
     "sampled_msa_num_seqs": 0,  # rows (query + random others) to keep; 0 = all
     "msa_column_drop_rate": 0.0,  # probability to drop each MSA column
     "blindly_trust_msa": False,  # use the MSA without aligning it to the sequence
+    # Product of experts (any model type): comma list of esm, wt_esm, msa
+    "additional_experts": None,
+    "additional_expert_lambdas": None,  # weights; lambda_mpnn = 1 - sum(...)
+    "checkpoint_esm": None,  # ESM-2 weights (only needed for uncached logits)
+    "esm_cache_dir": None,  # directory caching ESM logits ({name}_{chain}.pt)
+    "remove_wt_from_msa": True,  # MSA expert: blank the query row
     "msa_pairing": "paired",  # "paired" (rows matched by index) | "unpaired" (block-diagonal)
     # Design scope - if all None, design all residues
     "fixed_residues": None,
@@ -417,6 +423,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["msa_column_drop_rate"],
     )
     parser.add_argument(
+        "--additional_experts",
+        type=str,
+        help=(
+            "Experts to mix with the model (product of experts), comma "
+            "separated: esm, wt_esm, msa. The msa expert needs --msa_path(s)."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["additional_experts"],
+    )
+    parser.add_argument(
+        "--additional_expert_lambdas",
+        type=str,
+        help=(
+            "Comma separated weights, one per expert. The model gets "
+            "1 - sum(weights)."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["additional_expert_lambdas"],
+    )
+    parser.add_argument(
+        "--checkpoint_esm",
+        type=str,
+        help="ESM-2 weights (esm2_t36_3B_UR50D.pt); only needed if logits are not cached.",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["checkpoint_esm"],
+    )
+    parser.add_argument(
+        "--esm_cache_dir",
+        type=str,
+        help=(
+            "Directory in which ESM logits are cached as {name}_{chain}.pt, where "
+            "name is --name (default: the structure file name) and chain is the "
+            "0-based chain index."
+        ),
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["esm_cache_dir"],
+    )
+    parser.add_argument(
+        "--remove_wt_from_msa",
+        type=str2bool,
+        help="MSA expert: blank the query sequence so it does not count.",
+        default=MPNN_PER_INPUT_INFERENCE_DEFAULTS["remove_wt_from_msa"],
+    )
+    parser.add_argument(
         "--msa_pairing",
         type=str,
         choices=["paired", "unpaired"],
@@ -661,6 +707,23 @@ def parse_msa_paths(value: Any) -> dict[str, str] | None:
     return out
 
 
+def parse_float_list(value: Any) -> list[float] | None:
+    """Parse a comma separated string / list into a list of floats."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("["):
+            value = json.loads(text)
+        else:
+            value = [item for item in text.split(",") if item.strip()]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        value = [value]
+    return [float(v) for v in value]
+
+
 def parse_list_like(value: str | None) -> list[Any] | None:
     """Parse list-like CLI strings into Python lists."""
     # First, try JSON-like parsing.
@@ -756,6 +819,14 @@ def cli_to_json(args: argparse.Namespace) -> dict[str, Any]:
                 "msa_column_drop_rate": args.msa_column_drop_rate,
                 "blindly_trust_msa": args.blindly_trust_msa,
                 "msa_pairing": args.msa_pairing,
+                # Product of experts
+                "additional_experts": parse_list_like(args.additional_experts),
+                "additional_expert_lambdas": parse_float_list(
+                    args.additional_expert_lambdas
+                ),
+                "checkpoint_esm": args.checkpoint_esm,
+                "esm_cache_dir": args.esm_cache_dir,
+                "remove_wt_from_msa": args.remove_wt_from_msa,
                 # Design scope - if all None, design all residues
                 "fixed_residues": parse_list_like(args.fixed_residues),
                 "designed_residues": parse_list_like(args.designed_residues),
@@ -1183,6 +1254,40 @@ class MPNNInferenceInput:
                 raise TypeError("msa_column_drop_rate must be numeric when provided.")
             if rate > 1:
                 raise ValueError("msa_column_drop_rate must be <= 1.")
+        experts = input_dict.get("additional_experts")
+        lambdas = input_dict.get("additional_expert_lambdas")
+        if experts is not None:
+            if not isinstance(experts, list) or not all(
+                isinstance(e, str) for e in experts
+            ):
+                raise TypeError("additional_experts must be a list of strings.")
+            for e in experts:
+                if e not in ("esm", "wt_esm", "msa"):
+                    raise ValueError(
+                        f"Unknown expert {e!r}; expected esm, wt_esm or msa."
+                    )
+            if lambdas is None or len(lambdas) != len(experts):
+                raise ValueError(
+                    "additional_expert_lambdas must have one weight per expert."
+                )
+            if any(
+                isinstance(x, bool) or not isinstance(x, (int, float)) for x in lambdas
+            ):
+                raise TypeError("additional_expert_lambdas must be numeric.")
+            if any(x < 0 for x in lambdas) or sum(lambdas) > 1:
+                raise ValueError(
+                    "Expert lambdas must be non-negative and sum to at most 1."
+                )
+            if "msa" in experts and not (
+                input_dict.get("msa_paths") or input_dict.get("msa_path")
+            ):
+                raise ValueError("The 'msa' expert requires msa_path or msa_paths.")
+        elif lambdas is not None:
+            raise ValueError("additional_expert_lambdas requires additional_experts.")
+        for key in ("checkpoint_esm", "esm_cache_dir"):
+            value = input_dict.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{key} must be a string when provided.")
         pairing = input_dict.get("msa_pairing")
         if pairing is not None and pairing not in ("paired", "unpaired"):
             raise ValueError("msa_pairing must be 'paired' or 'unpaired'.")
@@ -1732,6 +1837,9 @@ class MPNNInferenceInput:
                 chain: _absolute_path_or_none(path)
                 for chain, path in input_dict["msa_paths"].items()
             }
+        for key in ("checkpoint_esm", "esm_cache_dir"):
+            if input_dict.get(key):
+                input_dict[key] = _absolute_path_or_none(input_dict[key])
         if input_dict.get("msa_path"):
             input_dict["msa_path"] = _absolute_path_or_none(input_dict["msa_path"])
 

@@ -1685,7 +1685,9 @@ class ProteinMPNN(nn.Module):
                 # the updated node features for the decoder, after applying the
                 # layer at the current decoding index.
                 if not torch.is_grad_enabled():
-                    h_V_decoder_stack[layer_idx + 1][batch_idx, i] = h_V_decoder_i
+                    h_V_decoder_stack[layer_idx + 1][batch_idx, i] = h_V_decoder_i.to(
+                        h_V_decoder_stack[layer_idx + 1].dtype
+                    )
                 else:
                     # For gradient tracking, we can't use in-place operations.
                     h_V_decoder_stack[layer_idx + 1] = h_V_decoder_stack[
@@ -1693,7 +1695,7 @@ class ProteinMPNN(nn.Module):
                     ].scatter(
                         1,
                         i.unsqueeze(-1).expand(-1, -1, self.hidden_dim),
-                        h_V_decoder_i,
+                        h_V_decoder_i.to(h_V_decoder_stack[layer_idx + 1].dtype),
                     )
 
             # logits_step_i [B, 1, self.vocab_size] - the model's logits for the
@@ -1737,15 +1739,17 @@ class ProteinMPNN(nn.Module):
                 # probabilities, and log probabilities for the current decoding
                 # index. These are saved but not sampled for invalid/fixed
                 # residues.
-                logits[batch_idx, i] = logits_i
-                probs[batch_idx, i] = probs_i
-                probs_sample[batch_idx, i] = probs_sample_i
+                logits[batch_idx, i] = logits_i.to(logits.dtype)
+                probs[batch_idx, i] = probs_i.to(probs.dtype)
+                probs_sample[batch_idx, i] = probs_sample_i.to(probs_sample.dtype)
                 if not torch.is_grad_enabled():
-                    log_probs[batch_idx, i] = log_probs_i
+                    log_probs[batch_idx, i] = log_probs_i.to(log_probs.dtype)
                 else:
                     # For gradient tracking, we can't use in-place operations.
                     log_probs = log_probs.scatter(
-                        1, i.unsqueeze(-1).expand(-1, -1, self.vocab_size), log_probs_i
+                        1,
+                        i.unsqueeze(-1).expand(-1, -1, self.vocab_size),
+                        log_probs_i.to(log_probs.dtype),
                     )
 
                 # Update the predicted sequence and argmax sequence for the
@@ -1764,11 +1768,13 @@ class ProteinMPNN(nn.Module):
                 # Update the decoder sequence embeddings with the predicted
                 # sequence for the current decoding index.
                 if not torch.is_grad_enabled():
-                    h_S[batch_idx, i] = h_S_i
+                    h_S[batch_idx, i] = h_S_i.to(h_S.dtype)
                 else:
                     # For gradient tracking, we can't use in-place operations.
                     h_S = h_S.scatter(
-                        1, i.unsqueeze(-1).expand(-1, -1, self.hidden_dim), h_S_i
+                        1,
+                        i.unsqueeze(-1).expand(-1, -1, self.hidden_dim),
+                        h_S_i.to(h_S.dtype),
                     )
             else:
                 # symm_group_end_mask [B, 1] - mask for the residues that are
@@ -1836,22 +1842,22 @@ class ProteinMPNN(nn.Module):
                 # is at the end of a symmetry group.
                 logits[symm_end_and_same_mask_vocab] = logits_i.expand(-1, L, -1)[
                     symm_end_and_same_mask_vocab
-                ]
+                ].to(logits.dtype)
                 probs[symm_end_and_same_mask_vocab] = probs_i.expand(-1, L, -1)[
                     symm_end_and_same_mask_vocab
-                ]
+                ].to(probs.dtype)
                 probs_sample[symm_end_and_same_mask_vocab] = probs_sample_i.expand(
                     -1, L, -1
-                )[symm_end_and_same_mask_vocab]
+                )[symm_end_and_same_mask_vocab].to(probs_sample.dtype)
                 if not torch.is_grad_enabled():
                     log_probs[symm_end_and_same_mask_vocab] = log_probs_i.expand(
                         -1, L, -1
-                    )[symm_end_and_same_mask_vocab]
+                    )[symm_end_and_same_mask_vocab].to(log_probs.dtype)
                 else:
                     # For gradient tracking, we can't use in-place operations.
                     log_probs = torch.where(
                         symm_end_and_same_mask_vocab,
-                        log_probs_i.expand(-1, L, -1),
+                        log_probs_i.expand(-1, L, -1).to(log_probs.dtype),
                         log_probs,
                     )
 
@@ -1875,11 +1881,13 @@ class ProteinMPNN(nn.Module):
                 if not torch.is_grad_enabled():
                     h_S[symm_end_and_same_mask_for_hidden] = h_S_i.expand(-1, L, -1)[
                         symm_end_and_same_mask_for_hidden
-                    ]
+                    ].to(h_S.dtype)
                 else:
                     # For gradient tracking, we can't use in-place operations.
                     h_S = torch.where(
-                        symm_end_and_same_mask_for_hidden, h_S_i.expand(-1, L, -1), h_S
+                        symm_end_and_same_mask_for_hidden,
+                        h_S_i.expand(-1, L, -1).to(h_S.dtype),
+                        h_S,
                     )
 
                 # Zero out the current position logits (used for accumulation)

@@ -9,8 +9,20 @@ CHECKPOINT=/path/to/msa_mpnn_latest.pt bash run_msa_mpnn_inference.sh
 | File | What it is |
 |---|---|
 | `run_msa_mpnn_inference.sh` | The example command, with the MSA settings explained |
+| `run_msa_mpnn_inference_apptainer.sh` | Runs the script above inside the foundry MPNN apptainer |
 | `1lvm.pdb` | Input structure |
 | `1lvm_msa_64seqs.a3m` | The query plus 63 homologs (the top of the original 15k-sequence MSA) |
+
+To run it in an apptainer instead (spec: `foundry_mpnn.spec`, which installs this repo
+into the image):
+
+```bash
+cd ~/apptainer_defs && apptainer build foundry_mpnn.sif foundry_mpnn.spec   # once
+CHECKPOINT=/path/to/msa_mpnn_latest.pt bash run_msa_mpnn_inference_apptainer.sh
+```
+
+The image holds the code as it was when built. Set `FOUNDRY_SRC=/path/to/foundry` to run
+a working tree without rebuilding.
 
 Outputs go to `results/`: `1lvm.fa` (designed sequences) and `1lvm_b0_d*.cif`
 (structures with per-residue confidence).

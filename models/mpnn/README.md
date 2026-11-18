@@ -130,6 +130,8 @@ wget https://files.ipd.uw.edu/pub/ligandmpnn/solublempnn_v_48_030.pt
 ### A. Command Line Inference
 Detailed documentation coming soon!
 
+For a runnable MSA-MPNN example (structure, MSA, and script), see [`docs/examples/msa_mpnn`](docs/examples/msa_mpnn/README.md).
+
 ### B. JSON-based Inference
 Detailed documentation coming soon!
 

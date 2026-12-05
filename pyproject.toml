@@ -45,9 +45,7 @@ dependencies = [
     "dm-tree>=0.1.6",
     "zstandard",
     "pandas",
-    # atomworks 3.0.4 removed AnnotateCovalentModifications(p_reassign_modified_residue=...),
-    # which the mpnn pipeline still passes; ci-constraints.txt pins 3.0.1.
-    "atomworks[ml]>=3.0.1,<3.0.4",
+    "atomworks[ml]>=3.0.2,<3.1",
     "ipykernel>=6.31.0",
     "assertpy",
     "toolz",
@@ -95,7 +93,7 @@ dev = [
     "pytest-dotenv>=0.5.2", # load environment variables from .env file
     "pytest-cov>=4.1.0", # generate coverage report
     "pytest-benchmark>=5.0.0", # benchmark tests for speed
-    "atomworks[ml,dev,openbabel]>=3.0.1,<3.0.4",
+    "atomworks[ml,dev,openbabel]>=3.0.2,<3.1",
     "pre-commit"
 ]
 [project.scripts]
@@ -140,6 +138,11 @@ exclude = [
   "**/*.mp4",
   "**/*.gif",
 ]
+
+# uv 0.13.4 or newer is required (emSign CA incident, October 2026); older uv
+# releases still trust the withdrawn emSign root CA certificate.
+[tool.uv]
+required-version = ">=0.13.4"
 
 # Formatting & linting settings -------------------------------------------------------
 [tool.ruff]

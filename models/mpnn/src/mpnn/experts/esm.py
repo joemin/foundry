@@ -11,6 +11,7 @@ loaded if a needed row is missing from the cache.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -87,7 +88,15 @@ def _load_esm(checkpoint_esm: str, device: torch.device):
                 "checkpoint_esm is required to compute ESM logits that are not "
                 "in the cache."
             )
-        model, alphabet = esm.pretrained.load_model_and_alphabet(checkpoint_esm)
+        # fair-esm's own local loader calls torch.load() without weights_only=False, which
+        # torch >= 2.6 rejects for the ESM-2 checkpoints (they pickle an argparse.Namespace).
+        # Load the file here instead, then build the model with fair-esm's core builder.
+        # weights_only=False unpickles arbitrary objects: only point checkpoint_esm at
+        # ESM-2 weights you trust. Contact-regression weights are not needed for logits.
+        model_data = torch.load(checkpoint_esm, map_location="cpu", weights_only=False)
+        model, alphabet = esm.pretrained.load_model_and_alphabet_core(
+            Path(checkpoint_esm).stem, model_data, None
+        )
         _ESM_MODEL_CACHE[key] = (model.eval().to(device), alphabet)
     return _ESM_MODEL_CACHE[key]
 
